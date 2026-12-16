@@ -1,0 +1,16 @@
+# Entornos y herramientas descargadas por los instaladores
+.venv/
+.herramientas/
+__pycache__/
+*.pyc
+
+# Resultados de compilación
+build/
+dist/
+*.spec
+*.dmg
+El Apremiador * (Windows).zip
+
+# Sistema
+.DS_Store
+Thumbs.db

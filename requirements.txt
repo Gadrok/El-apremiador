@@ -1,0 +1,10 @@
+# Dependencias de El Apremiador (Python 3.15). Límites: versión mayor actual.
+# PyMuPDF se mantiene en la rama 1.x: la 2.x arrastra onnxruntime y numpy (sin paquetes para
+# Python 3.15 y unos 60 MB que la app no usa).
+pymupdf>=1.28,<2
+python-docx>=1.2,<2
+lxml>=6.0,<7
+tkinterdnd2>=0.7,<0.8
+pillow>=13.0,<14
+ocrmac>=1.0.1,<2; sys_platform == "darwin"
+pyobjc-framework-Vision>=13.1,<14; sys_platform == "darwin"

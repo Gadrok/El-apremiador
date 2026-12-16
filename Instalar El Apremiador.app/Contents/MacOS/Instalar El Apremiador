@@ -1,0 +1,51 @@
+#!/bin/bash
+# Instalar El Apremiador: abre el asistente de instalación (sin Terminal).
+# Autor: Fernando Jesús Hernández Ruiz, Técnico de Administración General, Ayuntamiento de Benalmádena.
+#
+# Compila en este Mac el asistente (AppleScript, con ventana de progreso) a partir de
+# Contents/Resources/instalador.applescript y lo abre. El asistente ejecuta instalar.sh
+# en segundo plano, desde la carpeta del proyecto donde está este instalador.
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+ESTE="$(cd "$(dirname "$0")/../.." && pwd -P)"
+CACHE="$HOME/Library/Caches/es.benalmadena.rrhh.resumidor.instalador"
+LOGS="$HOME/Library/Logs/El Apremiador"
+mkdir -p "$CACHE" "$LOGS"
+exec 2>>"$LOGS/asistente.log"
+
+aviso() {
+  osascript -e "display alert \"Instalar El Apremiador\" message \"$1\" as critical buttons {\"Cerrar\"}" >/dev/null
+}
+es_proyecto() { [ -f "$1/instalar.sh" ] && [ -f "$1/pyproject.toml" ] && grep -q 'el-apremiador' "$1/pyproject.toml"; }
+
+PROYECTO="$(dirname "$ESTE")"
+if ! es_proyecto "$PROYECTO"; then
+  # macOS puede abrir apps descargadas desde una ubicación temporal ("App Translocation").
+  # Se busca la carpeta del proyecto con Spotlight y, si no aparece, se pregunta.
+  PROYECTO=""
+  while IFS= read -r candidato; do
+    d="$(dirname "$candidato")"
+    if es_proyecto "$d"; then PROYECTO="$d"; break; fi
+  done < <(mdfind -name "pyproject.toml" 2>/dev/null | grep -v "/AppTranslocation/" | head -50)
+  if [ -z "$PROYECTO" ]; then
+    PROYECTO="$(osascript -e 'POSIX path of (choose folder with prompt "Selecciona la carpeta ElApremiador (la que contiene este instalador):")' 2>/dev/null)"
+    PROYECTO="${PROYECTO%/}"
+  fi
+  if [ -z "$PROYECTO" ] || ! es_proyecto "$PROYECTO"; then
+    aviso "No se encuentra la carpeta del proyecto. Mueve la carpeta ElApremiador completa (por ejemplo, a Documentos) y vuelve a abrir el instalador desde ella."
+    exit 1
+  fi
+fi
+printf '%s' "$PROYECTO" > "$CACHE/proyecto.txt"
+
+ASISTENTE="$CACHE/Instalar El Apremiador.app"
+rm -rf "$ASISTENTE"
+if ! osacompile -o "$ASISTENTE" "$ESTE/Contents/Resources/instalador.applescript"; then
+  aviso "No se ha podido preparar el asistente de instalación. Detalle en ~/Library/Logs/El Apremiador/asistente.log"
+  exit 1
+fi
+cp "$ESTE/Contents/Resources/instalador.icns" "$ASISTENTE/Contents/Resources/applet.icns" 2>/dev/null || true
+plutil -replace CFBundleName -string "Instalar El Apremiador" "$ASISTENTE/Contents/Info.plist" 2>/dev/null || true
+plutil -replace CFBundleIdentifier -string "es.benalmadena.rrhh.resumidor.asistente" "$ASISTENTE/Contents/Info.plist" 2>/dev/null || true
+codesign --force --deep --sign - "$ASISTENTE" >/dev/null 2>&1 || true
+touch "$ASISTENTE"
+open "$ASISTENTE"

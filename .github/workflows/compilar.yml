@@ -1,0 +1,43 @@
+# Compila El Apremiador para macOS (Apple Silicon) y Windows en GitHub, con los mismos
+# scripts que se usan en casa: Python 3.15 aislado con uv, PyInstaller en modo carpeta.
+# Uso: sube el proyecto a un repositorio privado y ve a Actions > Compilar > Run workflow.
+# Autor: Fernando Jesús Hernández Ruiz, Técnico de Administración General, Ayuntamiento de Benalmádena.
+name: Compilar
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar y autoprobar
+        run: ./instalar.sh --solo-compilar --no-interactivo
+      - name: Empaquetar
+        run: cd dist && ditto -c -k --keepParent "El Apremiador.app" "El-Apremiador-macOS.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: El-Apremiador-macOS
+          path: |
+            dist/El-Apremiador-macOS.zip
+            build/autoprueba.txt
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar y autoprobar
+        shell: powershell
+        run: .\instalar.ps1 -SoloCompilar -SinVentana
+      - name: Empaquetar
+        shell: powershell
+        run: Compress-Archive -Path "dist\El Apremiador" -DestinationPath "dist\El-Apremiador-Windows.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: El-Apremiador-Windows
+          path: |
+            dist/El-Apremiador-Windows.zip
+            build/autoprueba.txt

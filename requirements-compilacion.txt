@@ -1,0 +1,3 @@
+# Solo para compilar la app (no se incluyen en ella)
+pyinstaller>=6.22,<7
+pyinstaller-hooks-contrib>=2026.10
