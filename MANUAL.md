@@ -1,11 +1,11 @@
-# El Apremiador 1.3.0: manual
+# El Apremiador 1.4.0: manual
 
 Resumidor jurídico: ideas clave de alegaciones, sentencias y expedientes.
 
 Aplicación de escritorio para resumir documentación con IA: alegaciones de procesos selectivos, sentencias y documentación general. Funciona en dos modos que se cambian con un botón:
 
 - **Local:** el modelo corre en el propio Mac (MTPLX, recomendado, u Ollama). Ningún documento sale del equipo.
-- **Nube:** el análisis lo hace un modelo de OpenRouter (por ejemplo Claude Sonnet 5.5 u Opus 5.5), seudonimizando antes los datos identificativos.
+- **Nube:** el análisis lo hace un modelo de OpenRouter (GPT 6.3 Astra por defecto), seudonimizando antes los datos identificativos.
 
 Autor: Fernando Jesús Hernández Ruiz, Técnico de Administración General, Ayuntamiento de Benalmádena.
 
@@ -29,7 +29,7 @@ Formatos admitidos: PDF (con texto o escaneado), Word .docx, .odt, .txt, .md e i
 
 ## Instalación
 
-La instalación normal, sin Terminal, se explica en **LEEME.md** (Mac: "Instalar El Apremiador"; Windows: "Instalar El Apremiador.cmd"). Esta sección recoge la configuración de los motores de IA.
+La instalación normal, sin Terminal, se explica en **LEEME.md** para Mac y **LEEME_windows.md** para Windows. Esta sección recoge la configuración de los motores de IA.
 
 ## Configuración de los motores
 
@@ -56,24 +56,24 @@ La app desactiva el modo "pensamiento" de los modelos que lo tienen, porque para
 
 ### 1 bis. Motor local alternativo: Ollama
 
-Instala Ollama desde https://ollama.com, descarga un modelo (por ejemplo `ollama pull qwen3.6:35b`) y elige Ollama en Ajustes > Local.
+Instala Ollama desde https://ollama.com, descarga un modelo (por ejemplo `ollama pull qwen3.8:27b`) y elige Ollama en Ajustes > Local.
 
 ### 2. Modo nube: OpenRouter (opcional)
 
 1. Crea una cuenta en https://openrouter.ai, añade saldo y genera una clave.
-2. En la app: Ajustes > Nube (OpenRouter) > pega la clave. Se guarda en el Llavero de macOS, no en archivos.
-3. Elige el modelo. Sonnet 5.5 basta para alegaciones y resúmenes; Opus 5.5 para sentencias complejas. "Cargar todos los modelos" muestra el catálogo completo.
+2. En la app: Ajustes > Nube (OpenRouter) > pega la clave. En Mac se guarda en el Llavero. En Windows se usa el Administrador de credenciales o, si falla, el archivo de ajustes de la versión anterior.
+3. Elige el modelo. El modelo por defecto es GPT 6.3 Astra (`openai/gpt-6.3-astra`). Consulta sus tarifas antes de trabajar en la nube. "Cargar todos los modelos" muestra el catálogo completo.
 
 Protecciones del modo nube:
 
 - **Proveedores:** cada petición exige a OpenRouter que solo use proveedores que no entrenen con los datos y, por defecto, que no los retengan (opción ZDR). Si ningún proveedor del modelo cumple, la app da error en lugar de enviar los datos a otro sitio.
-- **Seudonimización básica (activada por defecto):** antes de enviar, sustituye por marcadores ([PERSONA_1], [DNI_1]...) los DNI, NIE, IBAN, correos, teléfonos, nombres de archivo y los nombres que aparecen con tratamiento (D., Dña., Sr., Sra.) o con fórmulas de comparecencia ("con DNI", "mayor de edad", "interpone", "formula"...). La tabla de equivalencias se queda en el equipo y el resultado se muestra con los datos reales.
+- **Seudonimización (activada por defecto):** antes de enviar, sustituye por marcadores ([PERSONA_1], [DNI_1]...) los DNI, NIE, IBAN, correos, teléfonos, domicilios, fechas de nacimiento, números de Seguridad Social, nombres de archivo y los nombres que aparecen con tratamiento (D., Dña., Sr., Sra.) o con fórmulas de comparecencia ("con DNI", "mayor de edad", "interpone", "formula"...). La tabla de equivalencias se queda en el equipo y el resultado se muestra con los datos reales.
 - **Aviso:** la seudonimización no detecta todos los nombres. Para expedientes con datos sensibles, pásalos antes por el Anonimizador o usa el modo local.
-- **Rapidez:** en la nube se lanzan varias peticiones a la vez (4 por defecto), así que 30 alegaciones tardan pocos minutos.
+- **Rapidez:** en la nube se lanzan varias peticiones a la vez (4 por defecto), con tiempos y costes variables según el modelo y la longitud de los escritos.
 
 ### 3. OCR para escaneados
 
-En Mac no hace falta nada: usa el motor de Apple (Vision), sin conexión, y tiene prioridad aunque también tengas Tesseract. En Windows la app ya incluye el motor de Tesseract y solo necesita sus diccionarios: instala Tesseract de UB Mannheim marcando el idioma español (detalles en el LEEME). La app lo busca en Archivos de programa, en la carpeta de programas del usuario, en el PATH o en la variable TESSDATA_PREFIX. Ajustes > General indica qué motor se está usando.
+En Mac no hace falta nada: usa el motor de Apple (Vision), sin conexión, y tiene prioridad aunque también tengas Tesseract. En Windows se prefiere el OCR del sistema con idioma español o el del perfil. Tesseract con diccionarios de idioma sirve como respaldo en ambos sistemas. Ajustes > General indica qué motor se está usando.
 
 ### 4. Compilar a mano (opcional)
 
@@ -83,7 +83,7 @@ En Mac no hace falta nada: usa el motor de Apple (Vision), sin conexión, y tien
 
 **Probar sin compilar:** con uv, `uv venv --python 3.15.2 .venv`, `uv pip install -r requirements.txt` y `.venv/bin/python app.py`. La autoprueba se lanza con `app.py --selftest` y la medición de arranque con `app.py --medir-arranque`.
 
-**Pruebas automáticas:** `tests/regresion.py` compara los resultados con los de la versión 1.2 guardados en `tests/referencia/`, `tests/prueba_ocr.py` comprueba qué motor de OCR se elige en Mac y en Windows y lee un escaneado real, y `tests/prueba_completa.py` recorre los tres flujos contra el simulador de MTPLX, Ollama y OpenRouter (`tests/ollama_simulado.py`).
+**Pruebas automáticas:** `tests/regresion.py` compara los resultados con los de la versión 1.4 guardados en `tests/referencia/`, `tests/prueba_ocr.py` comprueba qué motor de OCR se elige en Mac y en Windows y lee un escaneado real, y `tests/prueba_completa.py` recorre los tres flujos contra el simulador de MTPLX, Ollama y OpenRouter (`tests/ollama_simulado.py`).
 
 ## Uso
 
@@ -91,6 +91,19 @@ En Mac no hace falta nada: usa el motor de Apple (Vision), sin conexión, y tien
 2. Arrastra los documentos a la lista.
 3. Elige el tipo de análisis e indica, si quieres, el contexto en una línea.
 4. Pulsa Resumir.
+
+## Trabajar con alegaciones
+
+* Añade los escritos como documentos. En **Alegaciones > Adjuntar bases o plantilla** puedes elegir un archivo aparte que se usa como referencia y se excluye del recuento. Si supera el espacio reservado, el programa pide un extracto. Para otro expediente, usa **Vaciar**, que también retira la referencia y desmarca el borrador.
+* El fin de plazo es opcional y se recuerda entre sesiones. Revísalo o déjalo vacío. El cuadro compara fechas de registro con el día indicado. Una fecha del propio escrito no acredita su presentación. Si falta el sello, comprueba el expediente. El aviso no calcula días hábiles, ampliaciones ni hora límite.
+* Revisa los avisos, las páginas leídas y los escritos agrupados. El cuadro incluye una fila por archivo. **Cuadro CSV** guarda solo la tabla para Excel. **Word** incluye todo el resultado.
+* **Alegaciones > Añadir borrador de contestación por cuestión** añade una propuesta para revisar. Puede requerir más llamadas. En modo nube también se envía la referencia con las protecciones elegidas. Comprueba hechos y citas antes de usar el texto.
+
+## Recuperar trabajo
+
+Si se interrumpe el análisis, pulsa **Resumir** con los mismos documentos y ajustes sin cerrar la aplicación. La sesión conserva hasta 400 respuestas completas en memoria. Una petición que se interrumpe puede generar coste aunque se repita.
+
+En **Ajustes > General** puedes activar la conservación local de los 20 últimos resultados. Se guardan con los nombres y demás datos reales en la subcarpeta `historial` de los ajustes. El historial está desactivado de inicio. **Archivo > Resultados anteriores** recupera los análisis terminados. Guarda los cambios manuales en Word o texto. Desactivar el historial conserva las copias existentes hasta que pulses **Borrar resultados anteriores**.
 
 ## Límites
 
@@ -106,7 +119,7 @@ La autoría figura en el pie de la ventana, en el botón y el menú "Acerca de",
 
 ## Estructura del código
 
-- `Instalar El Apremiador.app` e `instalar.sh`: instalación en Mac sin Terminal (ventana de progreso y trabajo en segundo plano).
+- `Instalar El Apremiador.applescript` e `instalar.sh`: instalación en Mac sin Terminal (ventana de progreso y trabajo en segundo plano).
 - `Instalar El Apremiador.cmd` e `instalar.ps1`: instalación en Windows con ventana de progreso.
 - `pyproject.toml`, `.python-version`, `requirements*.txt`: versión de Python (3.15) y librerías.
 - `herramientas/icono.py`: genera los iconos de la app y del instalador.

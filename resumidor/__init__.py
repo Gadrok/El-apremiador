@@ -3,7 +3,7 @@
 Autor: Fernando Jesús Hernández Ruiz, Técnico de Administración General, Ayuntamiento de Benalmádena.
 """
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 NOMBRE = "El Apremiador"
 LEMA = "Resumidor jurídico: ideas clave de alegaciones, sentencias y expedientes"
 COPYRIGHT = "© 2026 Fernando Jesús Hernández Ruiz, Técnico de Administración General, Ayuntamiento de Benalmádena"

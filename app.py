@@ -16,7 +16,6 @@ import time
 
 T_INICIO = time.perf_counter()  # para --medir-arranque
 
-import json  # noqa: E402
 import os  # noqa: E402
 import queue  # noqa: E402
 import sys  # noqa: E402
@@ -25,16 +24,22 @@ import tkinter as tk  # noqa: E402
 from tkinter import ttk  # noqa: E402
 
 from resumidor import AUTORIA, COPYRIGHT, LEMA, NOMBRE, __version__  # noqa: E402
-from resumidor.config import ESFUERZOS, MODELOS_NUBE_SUGERIDOS, MODOS, MOTORES_LOCALES, ConfigIA  # noqa: E402
+from resumidor.config import (ESFUERZOS, MODELOS_NUBE_SUGERIDOS, MODOS, MOTORES_LOCALES, ConfigIA,  # noqa: E402,F401
+                              carpeta_config, cargar_config)
 
 # Carga diferida (Python 3.15): nada de esto se importa hasta que se usa por primera vez
-lazy from dataclasses import asdict, replace
+lazy import traceback
+lazy from dataclasses import replace
+lazy from datetime import date
 lazy from tkinter import filedialog, messagebox
-lazy from resumidor import secretos
-lazy from resumidor.exportar import a_texto, guardar_docx, guardar_txt
+lazy from resumidor import historial, secretos
+lazy from resumidor.config import guardar_config as _guardar_config
+lazy from resumidor.exportar import a_texto, guardar_csv, guardar_docx, guardar_txt
 lazy from resumidor.extraccion import EXTENSIONES, motor_ocr
 lazy from resumidor.ia import Cancelado, ErrorIA, crear_cliente
+lazy from resumidor.limpieza import leer_fecha_usuario
 lazy from resumidor.procesos import Bloque, analizar
+lazy from resumidor.registro import configurar as registro, ruta_registro
 
 if sys.platform == "darwin":
     FAMILIA = "Helvetica Neue"
@@ -56,37 +61,27 @@ LINEA = "#E2E2DE"
 # Configuración persistente
 # ---------------------------------------------------------------------------
 
-def carpeta_config() -> str:
-    if sys.platform == "darwin":
-        base = os.path.expanduser("~/Library/Application Support")
-    elif os.name == "nt":
-        base = os.environ.get("APPDATA", os.path.expanduser("~"))
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
-    ruta = os.path.join(base, "Resumidor Juridico")  # nombre interno: conserva los ajustes de versiones anteriores
-    os.makedirs(ruta, exist_ok=True)
-    return ruta
-
-
-def cargar_config() -> ConfigIA:
-    cfg = ConfigIA()
-    try:
-        with open(os.path.join(carpeta_config(), "config.json"), encoding="utf-8") as f:
-            datos = json.load(f)
-        for k, v in datos.items():
-            if hasattr(cfg, k):
-                setattr(cfg, k, type(getattr(cfg, k))(v))
-    except Exception:
-        pass
-    return cfg
-
+# La carpeta conserva el nombre interno "Resumidor Juridico" (ver resumidor/config.py)
 
 def guardar_config(cfg: ConfigIA) -> None:
     try:
-        with open(os.path.join(carpeta_config(), "config.json"), "w", encoding="utf-8") as f:
-            json.dump(asdict(cfg), f, ensure_ascii=False, indent=2)
+        _guardar_config(cfg)
     except Exception:
-        pass
+        registro().exception("No se han podido guardar los ajustes")
+
+
+def _mensaje_guardado(exc: Exception, ruta: str) -> str:
+    """Error al guardar explicado sin jerga."""
+    if isinstance(exc, IsADirectoryError):
+        return f"No se ha podido guardar: ya existe una carpeta llamada «{os.path.basename(ruta)}». Elige otro nombre."
+    if isinstance(exc, PermissionError):
+        return (f"No se ha podido guardar «{os.path.basename(ruta)}»: el archivo está abierto en Word u otro programa, "
+                "o no tienes permiso para escribir en esa carpeta. Ciérralo o elige otro nombre o carpeta.")
+    if isinstance(exc, FileNotFoundError):
+        return f"No se ha podido guardar: la carpeta de destino ya no existe ({os.path.dirname(ruta)})."
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) == 28:
+        return "No se ha podido guardar: no queda espacio libre en el disco."
+    return f"No se ha podido guardar: {exc}"
 
 
 def _duracion(segundos: float) -> str:
@@ -103,10 +98,16 @@ class Aplicacion:
         self.raiz = raiz
         self.cfg = cargar_config()
         self.rutas: list[str] = []
+        self.referencia = ""
+        self.borrador = tk.BooleanVar(master=raiz, value=False)
         self.cola: queue.Queue = queue.Queue()
         self.cancelar = threading.Event()
         self.trabajando = False
         self.inicio = 0.0
+        self.estados: dict[int, str] = {}      # estado de cada documento en la lista
+        self.sin_guardar = False              # hay un resultado que no se ha guardado ni copiado
+        self.modo_resultado = ""              # tipo de análisis del resultado mostrado
+        raiz.report_callback_exception = self._error_inesperado
 
         raiz.title(NOMBRE)
         raiz.geometry("1180x760")
@@ -121,6 +122,15 @@ class Aplicacion:
         self.arrastre = False
         # Lo que no hace falta para ver la ventana, después de mostrarla
         self.raiz.after(60, self._tras_mostrar)
+
+    def _error_inesperado(self, tipo, valor, rastro) -> None:
+        """Error no previsto en la ventana: se anota en el registro y se avisa sin cerrar la app."""
+        registro().error("Error en la ventana:\n%s", "".join(traceback.format_exception(tipo, valor, rastro)))
+        try:
+            messagebox.showerror(NOMBRE, f"Se ha producido un error inesperado: {valor}\n\nLos detalles se han "
+                                         f"anotado en {ruta_registro()}.")
+        except Exception:
+            pass
 
     def _diferir(self, orden):
         """Ejecuta la orden cuando Tk termina de procesar el evento actual. En macOS 27 los menús que
@@ -163,11 +173,20 @@ class Aplicacion:
         archivo.add_command(label="Guardar resultado en Word…", accelerator=f"{tecla}+S",
                             command=self._diferir(lambda: self.guardar("docx")))
         archivo.add_command(label="Guardar resultado en texto…", command=self._diferir(lambda: self.guardar("txt")))
+        archivo.add_command(label="Guardar cuadro de escritos en CSV (Excel)…",
+                            command=self._diferir(lambda: self.guardar("csv")))
+        archivo.add_separator()
+        archivo.add_command(label="Resultados anteriores…", command=self._diferir(self.ver_historial))
         if not mac:
             archivo.add_separator()
             archivo.add_command(label="Ajustes…", command=self._diferir(self.ajustes))
             archivo.add_command(label="Salir", accelerator=f"{tecla}+Q", command=self._diferir(self.salir))
         barra.add_cascade(label="Archivo", menu=archivo)
+        opciones = tk.Menu(barra, tearoff=False)
+        opciones.add_command(label="Adjuntar bases o plantilla…", command=self._diferir(self.adjuntar_referencia))
+        opciones.add_command(label="Quitar referencia", command=self.quitar_referencia)
+        opciones.add_checkbutton(label="Añadir borrador de contestación por cuestión", variable=self.borrador)
+        barra.add_cascade(label="Alegaciones", menu=opciones)
         edicion = tk.Menu(barra, tearoff=False)
         edicion.add_command(label="Copiar todo el resultado", command=self._diferir(self.copiar))
         barra.add_cascade(label="Edición", menu=edicion)
@@ -184,6 +203,14 @@ class Aplicacion:
     def salir(self) -> None:
         if self.trabajando and not messagebox.askyesno(NOMBRE, "Hay un análisis en curso. ¿Cancelarlo y salir?"):
             return
+        if self.sin_guardar:
+            respuesta = messagebox.askyesnocancel(
+                NOMBRE, "El resultado no se ha guardado. ¿Guardarlo en Word antes de salir?")
+            if respuesta is None:
+                return
+            if respuesta and not self.guardar("docx"):
+                return
+        guardar_config(self.cfg)
         self.cancelar.set()
         self.raiz.destroy()
 
@@ -309,6 +336,14 @@ class Aplicacion:
         self.contexto.pack(fill="x")
         ttk.Label(panel, text="Ej.: alegaciones a la plantilla provisional del primer\nejercicio, Auxiliar Administrativo (OEP 2025).",
                   style="Ayuda.TLabel", justify="left").pack(anchor="w", pady=(3, 0))
+        fila_plazo = ttk.Frame(panel, style="Tarjeta.TFrame")
+        fila_plazo.pack(fill="x", pady=(10, 0))
+        ttk.Label(fila_plazo, text="Fin del plazo (alegaciones, opcional):", style="Tarjeta.TLabel").pack(side="left")
+        self.plazo = ttk.Entry(fila_plazo, width=12)
+        self.plazo.insert(0, self.cfg.fin_plazo)
+        self.plazo.pack(side="right")
+        ttk.Label(panel, text="dd/mm/aaaa. Marca en el cuadro los escritos registrados después.",
+                  style="Ayuda.TLabel", justify="left").pack(anchor="w", pady=(3, 0))
 
 
         # Panel derecho: resultado
@@ -319,6 +354,9 @@ class Aplicacion:
         barra_res = ttk.Frame(derecha, style="Tarjeta.TFrame")
         barra_res.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         ttk.Label(barra_res, text="Resultado", style="Paso.TLabel").pack(side="left")
+        self.boton_csv = ttk.Button(barra_res, text="Cuadro CSV", command=self._diferir(lambda: self.guardar("csv")),
+                                    state="disabled")
+        self.boton_csv.pack(side="right", padx=(6, 0))
         ttk.Button(barra_res, text="Guardar texto", command=self._diferir(lambda: self.guardar("txt"))).pack(side="right")
         ttk.Button(barra_res, text="Guardar Word", command=self._diferir(lambda: self.guardar("docx"))).pack(side="right", padx=6)
         ttk.Button(barra_res, text="Copiar", command=self.copiar).pack(side="right")
@@ -338,6 +376,9 @@ class Aplicacion:
         self.texto.tag_configure("literal", font=(FAMILIA, 11), lmargin1=24, lmargin2=24, foreground="#333333")
         self.texto.tag_configure("subtitulo", font=(FAMILIA, 13, "bold"), foreground=ACENTO, spacing1=4, spacing3=4)
         self.texto.tag_configure("cabeza", font=(FAMILIA, 12, "bold"))
+        self.texto.tag_configure("tabla", font=(FAMILIA, 10), tabs=("1c", "6c", "11c", "21c", "27c", "31.5c"),
+                                 lmargin1=4, lmargin2=4, spacing1=2, foreground="#333333")
+        self.texto.bind("<<Modified>>", self._modificado)
         self._menu_resultado()
         self.texto.tag_configure("parrafo")
         self._ayuda_inicial()
@@ -352,49 +393,93 @@ class Aplicacion:
             "Sentencia: localiza el fallo y los fundamentos de derecho y explica quién gana, en qué medida y por qué, "
             "además de costas, recursos y consecuencias prácticas. Incluye el texto literal del fallo para comprobarlo.",
             "Resumen general: ideas clave de cualquier documentación en párrafos claros.",
+            "En alegaciones se añade un cuadro con una fila por escrito (interesado, cuestiones, petición y fecha de "
+            "registro). Si indicas el fin del plazo, se marcan los presentados fuera de plazo. El cuadro se puede "
+            "guardar en CSV para Excel. En el menú Alegaciones puedes adjuntar las bases y pedir un borrador de contestación.",
             "Botón Local / Nube (arriba a la derecha): en Local los documentos no salen del equipo (MTPLX u Ollama); en Nube "
             "se usa OpenRouter con un modelo más potente, seudonimizando antes los datos identificativos.",
-            "El resultado es editable antes de copiarlo o guardarlo en Word (Book Antiqua 11, justificado).",
+            "El resultado es editable antes de copiarlo o guardarlo en Word (Book Antiqua 11, justificado). Puedes activar el "
+            "historial local en Ajustes > General y consultarlo en Archivo > Resultados anteriores.",
         ):
             self.texto.insert("end", linea + "\n\n", "parrafo")
 
     # -- documentos -----------------------------------------------------------
     def _anadir_rutas(self, rutas) -> None:
-        nuevas = 0
+        ignorados: list[str] = []
+        self._recoger(rutas, ignorados)
+        self.estados.clear()
+        self._refrescar_lista()
+        visibles = [os.path.basename(r) for r in ignorados if not os.path.basename(r).startswith((".", "~$"))]
+        if visibles:
+            antiguos = [n for n in visibles if n.lower().endswith(".doc")]
+            texto = f"{len(visibles)} archivo(s) no admitido(s) y no añadido(s): " + ", ".join(visibles[:6])
+            texto += "…" if len(visibles) > 6 else "."
+            self.estado.configure(text=texto)
+            if antiguos:
+                messagebox.showinfo(NOMBRE, "Los documentos .doc (Word antiguo) no se pueden leer directamente: "
+                                            "ábrelos en Word y guárdalos como .docx o PDF.\n\n" + "\n".join(antiguos[:10]))
+
+    def _recoger(self, rutas, ignorados: list[str]) -> None:
         for r in rutas:
             if os.path.isdir(r):
                 for raiz, _, archivos in os.walk(r):
-                    self._anadir_rutas(sorted(os.path.join(raiz, a) for a in archivos))
+                    self._recoger(sorted(os.path.join(raiz, a) for a in archivos), ignorados)
                 continue
-            if r.lower().endswith(EXTENSIONES) and r not in self.rutas:
+            if not r.lower().endswith(EXTENSIONES):
+                ignorados.append(r)
+            elif r not in self.rutas:
                 self.rutas.append(r)
-                nuevas += 1
-        self._refrescar_lista()
 
     def _refrescar_lista(self) -> None:
         self.lista.delete(0, "end")
-        for r in self.rutas:
-            self.lista.insert("end", "  " + os.path.basename(r))
+        for i, r in enumerate(self.rutas):
+            estado = self.estados.get(i)
+            self.lista.insert("end", "  " + os.path.basename(r) + (f"  ·  {estado}" if estado else ""))
+            if estado and estado.startswith("⚠"):
+                self.lista.itemconfigure(i, foreground="#B23B3B")
         if self.rutas:
             self.vacio.place_forget()
         else:
             self.vacio.place(relx=0.5, rely=0.5, anchor="center")
-        self.contador.configure(text=f"{len(self.rutas)} archivo(s)" if self.rutas else "")
+        self.contador.configure(text=("Bases: " + os.path.basename(self.referencia)[:23]) if self.referencia
+                                else (f"{len(self.rutas)} archivo(s)" if self.rutas else ""))
 
     def _soltar(self, evento) -> None:
         self._anadir_rutas(self.raiz.tk.splitlist(evento.data))
+
+    def adjuntar_referencia(self) -> None:
+        if self.trabajando:
+            return
+        ruta = filedialog.askopenfilename(title="Bases o plantilla de referencia",
+                                          filetypes=[("Documentos", " ".join("*" + e for e in EXTENSIONES))])
+        if ruta:
+            self.referencia = ruta
+            self.contador.configure(text="Bases: " + os.path.basename(ruta)[:23])
+
+    def quitar_referencia(self) -> None:
+        if not self.trabajando:
+            self.referencia = ""
+            self._refrescar_lista()
 
     def anadir(self) -> None:
         tipos = [("Documentos", " ".join("*" + e for e in EXTENSIONES)), ("Todos", "*.*")]
         self._anadir_rutas(filedialog.askopenfilenames(title="Selecciona los documentos", filetypes=tipos))
 
     def quitar(self) -> None:
+        if self.trabajando:
+            return
         for i in reversed(self.lista.curselection()):
             del self.rutas[i]
+        self.estados.clear()
         self._refrescar_lista()
 
     def vaciar(self) -> None:
+        if self.trabajando:
+            return
         self.rutas.clear()
+        self.referencia = ""
+        self.borrador.set(False)
+        self.estados.clear()
         self._refrescar_lista()
 
     # -- motor de IA -----------------------------------------------------------
@@ -412,7 +497,7 @@ class Aplicacion:
 
     def _actualizar_modo_ui(self) -> None:
         if self.cfg.en_nube:
-            seudo = "seudonimización básica activada" if self.cfg.seudonimizar else "SIN seudonimizar"
+            seudo = "seudonimización activada" if self.cfg.seudonimizar else "SIN seudonimizar"
             self.subtitulo.configure(text=f"Modo nube: los documentos se envían a OpenRouter ({seudo}).", foreground=NUBE)
         else:
             self.subtitulo.configure(text="Modo local: los documentos no salen de este equipo.", foreground=SUAVE)
@@ -428,10 +513,11 @@ class Aplicacion:
         if nuevo == "nube":
             aviso = (
                 "En modo nube el texto de los documentos se envía a OpenRouter y al proveedor del modelo elegido.\n\n"
-                f"Seudonimización básica: {'activada' if self.cfg.seudonimizar else 'DESACTIVADA'}. Sustituye DNI, NIE, "
-                "IBAN, correos, teléfonos y los nombres precedidos de D., Dña., Sr. o Sra., pero no detecta todos los "
-                "nombres.\n\nPara expedientes con datos personales sensibles, pásalos antes por el Anonimizador o "
-                "usa el modo local.\n\n¿Cambiar a modo nube?"
+                f"Seudonimización: {'activada' if self.cfg.seudonimizar else 'DESACTIVADA'}. Sustituye nombres y "
+                "apellidos, DNI y NIE, cuentas bancarias, correos, teléfonos, domicilios y otros datos personales con "
+                "las reglas del Anonimizador, pero un nombre poco común sin tratamiento ni contexto puede escaparse.\n\n"
+                "Para expedientes con datos personales sensibles, pásalos antes por el Anonimizador o usa el modo "
+                "local.\n\n¿Cambiar a modo nube?"
             )
             if not messagebox.askyesno(NOMBRE, aviso, icon="warning"):
                 self.modo_ia.set(self.cfg.modo)
@@ -450,10 +536,30 @@ class Aplicacion:
         if not self.rutas:
             messagebox.showinfo(NOMBRE, "Añade al menos un documento.")
             return
+        alegaciones = self.modo.get() == "alegaciones"
+        referencia = self.referencia if alegaciones else ""
+        borrador = alegaciones and self.borrador.get()
+        if referencia and referencia in self.rutas:
+            messagebox.showinfo(NOMBRE, "Quita las bases de la lista de escritos para que no se cuenten como alegación.")
+            return
+        plazo = self.plazo.get().strip() if alegaciones else ""
+        if plazo and leer_fecha_usuario(plazo) is None:
+            messagebox.showinfo(NOMBRE, "Escribe el fin del plazo como dd/mm/aaaa (por ejemplo, 15/11/2026) o déjalo vacío.")
+            return
+        if self.sin_guardar and not messagebox.askyesno(
+                NOMBRE, "El resultado actual no se ha guardado y se sustituirá por el nuevo análisis. Los cambios manuales se perderán. ¿Continuar?"):
+            return
+        if alegaciones and plazo != self.cfg.fin_plazo:
+            self.cfg.fin_plazo = plazo
+            guardar_config(self.cfg)
         if not self.cfg.en_nube and not self.cfg.es_local and not messagebox.askyesno(
             NOMBRE, f"La dirección del motor local ({self.cfg.url_activa}) no es este equipo. Los documentos saldrían "
                     "del ordenador. ¿Continuar?"):
             return
+        if self.cfg.en_nube and (referencia or borrador):
+            detalle = ("También se enviará la referencia " + os.path.basename(referencia) + ". " if referencia else "")
+            if not messagebox.askyesno(NOMBRE, detalle + "Las opciones de alegaciones pueden aumentar el coste en OpenRouter. ¿Continuar?"):
+                return
         cfg = replace(self.cfg)
         self.trabajando = True
         self.cancelar.clear()
@@ -463,20 +569,36 @@ class Aplicacion:
         self.barra["value"] = 0
         modo, rutas, contexto = self.modo.get(), list(self.rutas), self.contexto.get()
 
+        self.estados.clear()
+        self._refrescar_lista()
+
         def progreso(fraccion: float, mensaje: str) -> None:
             self.cola.put(("progreso", fraccion, mensaje))
+
+        def estado(indice: int, texto: str) -> None:
+            self.cola.put(("estado_doc", indice, texto))
 
         def tarea():
             try:
                 ok, mensaje = crear_cliente(cfg).comprobar()
                 if not ok:
                     raise ErrorIA(mensaje)
-                bloques = analizar(modo, rutas, cfg, contexto, progreso, self.cancelar)
-                self.cola.put(("fin", bloques))
+                bloques = analizar(modo, rutas, cfg, contexto, progreso, self.cancelar, estado,
+                                   referencia=referencia, borrador=borrador)
+                try:
+                    if cfg.guardar_historial:
+                        historial.guardar(bloques, modo, [os.path.basename(r) for r in rutas])
+                except Exception:
+                    registro().exception("No se ha podido guardar el resultado en el historial")
+                self.cola.put(("fin", bloques, modo))
             except Cancelado:
                 self.cola.put(("cancelado",))
-            except Exception as exc:
+            except ErrorIA as exc:
+                registro().warning("Análisis interrumpido (%s)", type(exc).__name__)
                 self.cola.put(("error", str(exc)))
+            except Exception as exc:
+                registro().exception("Error inesperado durante el análisis")
+                self.cola.put(("error", f"{exc}\n\nLos detalles se han anotado en {ruta_registro()}."))
 
         threading.Thread(target=tarea, daemon=True).start()
 
@@ -503,8 +625,12 @@ class Aplicacion:
                     _, fraccion, texto = msg
                     self.barra["value"] = fraccion
                     self.estado.configure(text=f"{texto}  ({_duracion(time.time() - self.inicio)})")
+                elif tipo == "estado_doc":
+                    _, indice, texto = msg
+                    self.estados[indice] = texto
+                    self._refrescar_lista()
                 elif tipo == "fin":
-                    self.mostrar(msg[1])
+                    self.mostrar(msg[1], msg[2])
                     self.barra["value"] = 1.0
                     self.estado.configure(text=f"Terminado en {_duracion(time.time() - self.inicio)}.")
                     self._terminar()
@@ -513,7 +639,7 @@ class Aplicacion:
                     self.estado.configure(text="Cancelado.")
                     self._terminar()
                 elif tipo == "error":
-                    self.estado.configure(text="Error.")
+                    self.estado.configure(text="Error. Lo ya analizado no se repetirá si vuelves a pulsar Resumir.")
                     self._terminar()
                     messagebox.showerror(NOMBRE, msg[1])
         except queue.Empty:
@@ -521,7 +647,7 @@ class Aplicacion:
         self.raiz.after(150, self._sondear)
 
     # -- resultado ----------------------------------------------------------------
-    def mostrar(self, bloques: list[Bloque]) -> None:
+    def mostrar(self, bloques: list[Bloque], modo: str = "", guardado: bool = False) -> None:
         self.texto.delete("1.0", "end")
         for b in bloques:
             # El encabezado va pegado a su párrafo; entre párrafos, una línea en blanco
@@ -529,15 +655,37 @@ class Aplicacion:
             self.texto.insert("end", b.texto + final, b.tipo)
         self.texto.edit_reset()
         self.texto.yview_moveto(0)
+        self.texto.edit_modified(False)
+        self.modo_resultado = modo
+        self.sin_guardar = not guardado
+        self.boton_csv.configure(state="normal" if any(b.tipo == "tabla" for b in bloques) else "disabled")
+
+    def _modificado(self, _evento=None) -> None:
+        if self.texto.edit_modified():
+            if self.modo_resultado:
+                self.sin_guardar = True
+            self.texto.edit_modified(False)
 
     def bloques_actuales(self) -> list[Bloque]:
-        bloques = []
+        bloques: list[Bloque] = []
         ultima = int(self.texto.index("end-1c").split(".")[0])
+        anterior_tabla = False
         for i in range(1, ultima + 1):
-            linea = self.texto.get(f"{i}.0", f"{i}.end").strip()
+            bruta = self.texto.get(f"{i}.0", f"{i}.end")
+            linea = bruta.strip()
             if not linea:
+                anterior_tabla = False
                 continue
             etiquetas = set(self.texto.tag_names(f"{i}.0"))
+            if "tabla" in etiquetas:
+                fila = bruta.strip(" \r\n")
+                if anterior_tabla:
+                    bloques[-1] = Bloque("tabla", bloques[-1].texto + "\n" + fila)
+                else:
+                    bloques.append(Bloque("tabla", fila))
+                anterior_tabla = True
+                continue
+            anterior_tabla = False
             tipo = next((t for t in ("titulo", "seccion", "subtitulo", "nota", "literal") if t in etiquetas), "parrafo")
             bloques.append(Bloque(tipo, linea))
         return bloques
@@ -581,24 +729,91 @@ class Aplicacion:
         self.raiz.clipboard_clear()
         self.raiz.clipboard_append(a_texto(self.bloques_actuales()))
         self.estado.configure(text="Resultado copiado al portapapeles.")
+        self.sin_guardar = False
 
-    def guardar(self, formato: str) -> None:
+    def _nombre_propuesto(self, extension: str) -> str:
+        base = {"alegaciones": "Alegaciones", "sentencia": "Sentencia", "general": "Resumen"}.get(self.modo_resultado, "Resumen")
+        if extension == ".csv":
+            base = "Cuadro de escritos"
+        if self.modo_resultado == "sentencia" and len(self.rutas) == 1:
+            base += " " + os.path.splitext(os.path.basename(self.rutas[0]))[0]
+        base = "".join(c for c in base if c not in '\\/:*?"<>|').strip()[:80]
+        return f"{base} {date.today().strftime('%Y-%m-%d')}{extension}"
+
+    def guardar(self, formato: str) -> bool:
         bloques = self.bloques_actuales()
         if not bloques:
-            return
-        if formato == "docx":
-            ruta = filedialog.asksaveasfilename(defaultextension=".docx", initialfile="Resumen.docx",
-                                                filetypes=[("Documento Word", "*.docx")])
-        else:
-            ruta = filedialog.asksaveasfilename(defaultextension=".txt", initialfile="Resumen.txt",
-                                                filetypes=[("Texto", "*.txt")])
+            return False
+        if formato == "csv" and not any(b.tipo == "tabla" for b in bloques):
+            messagebox.showinfo(NOMBRE, "Este resultado no tiene cuadro de escritos (solo lo tienen los análisis de "
+                                        "alegaciones).")
+            return False
+        tipos = {"docx": [("Documento Word", "*.docx")], "txt": [("Texto", "*.txt")],
+                 "csv": [("CSV para Excel", "*.csv")]}[formato]
+        ruta = filedialog.asksaveasfilename(defaultextension="." + formato, initialfile=self._nombre_propuesto("." + formato),
+                                            filetypes=tipos)
         if not ruta:
-            return
+            return False
         try:
-            (guardar_docx if formato == "docx" else guardar_txt)(bloques, ruta)
+            if formato == "csv":
+                guardar_csv(bloques, ruta)
+            else:
+                (guardar_docx if formato == "docx" else guardar_txt)(bloques, ruta)
             self.estado.configure(text=f"Guardado: {os.path.basename(ruta)}")
+            if formato != "csv":
+                self.sin_guardar = False
+            return True
         except Exception as exc:
-            messagebox.showerror(NOMBRE, f"No se ha podido guardar: {exc}")
+            registro().warning("No se ha podido guardar %s: %r", os.path.basename(ruta), exc)
+            messagebox.showerror(NOMBRE, _mensaje_guardado(exc, ruta))
+            return False
+
+    def ver_historial(self) -> None:
+        elementos = historial.listar()
+        if not elementos:
+            messagebox.showinfo(NOMBRE, "Todavía no hay resultados anteriores.")
+            return
+        v = tk.Toplevel(self.raiz)
+        v.title("Resultados anteriores")
+        v.configure(bg=TARJETA)
+        v.transient(self.raiz)
+        marco = ttk.Frame(v, style="Tarjeta.TFrame", padding=16)
+        marco.pack(fill="both", expand=True)
+        ttk.Label(marco, text="Últimos análisis (se guardan solos en este equipo; se conservan los 20 últimos)",
+                  style="Ayuda.TLabel").pack(anchor="w", pady=(0, 6))
+        lista = tk.Listbox(marco, width=90, height=12, font=(FAMILIA, 10), fg=TINTA, bg=TARJETA,
+                           selectbackground="#DCE6F0", selectforeground=TINTA, activestyle="none")
+        lista.pack(fill="both", expand=True)
+        for e in elementos:
+            fecha = e["fecha"].replace("T", " ")[:16]
+            docs = e["documentos"]
+            descripcion = ", ".join(docs[:3]) + (f" y {len(docs) - 3} más" if len(docs) > 3 else "")
+            lista.insert("end", f"  {fecha}  ·  {MODOS.get(e['modo'], e['modo'])}  ·  {descripcion}")
+        lista.selection_set(0)
+
+        def abrir(_evento=None):
+            sel = lista.curselection()
+            if not sel:
+                return
+            if self.sin_guardar and not messagebox.askyesno(
+                    NOMBRE, "El resultado actual no se ha guardado y se sustituirá. ¿Continuar?", parent=v):
+                return
+            e = elementos[sel[0]]
+            try:
+                self.mostrar(historial.cargar(e["ruta"]), e["modo"], guardado=True)
+            except Exception as exc:
+                messagebox.showerror(NOMBRE, f"No se ha podido abrir ese resultado: {exc}", parent=v)
+                return
+            self.estado.configure(text=f"Resultado anterior recuperado ({e['fecha'].replace('T', ' ')[:16]}).")
+            v.destroy()
+
+        lista.bind("<Double-Button-1>", abrir)
+        pie = ttk.Frame(marco, style="Tarjeta.TFrame")
+        pie.pack(fill="x", pady=(10, 0))
+        ttk.Button(pie, text="Cerrar", command=v.destroy).pack(side="right")
+        ttk.Button(pie, text="Abrir", style="Acento.TButton", command=abrir).pack(side="right", padx=(0, 8))
+        self._centrar(v)
+        v.grab_set()
 
     # -- diálogos -------------------------------------------------------------------
     def ajustes(self, pestana: str = "") -> None:
@@ -645,16 +860,43 @@ class Aplicacion:
         motor.trace_add("write", sincronizar)
         sincronizar()
 
+        def en_segundo_plano(boton, consulta, al_terminar):
+            """Consulta de red sin congelar la ventana; el resultado vuelve al hilo de Tk."""
+            boton.configure(state="disabled")
+            resultado: dict = {}
+
+            def trabajo():
+                try:
+                    resultado["lista"] = consulta()
+                except Exception as exc:  # noqa: BLE001
+                    resultado["error"] = exc
+
+            hilo = threading.Thread(target=trabajo, daemon=True)
+            hilo.start()
+
+            def comprobar_fin():
+                if hilo.is_alive():
+                    v.after(100, comprobar_fin)
+                    return
+                if v.winfo_exists():
+                    boton.configure(state="normal")
+                    al_terminar(resultado.get("lista"), resultado.get("error"))
+            v.after(100, comprobar_fin)
+
         def cargar_local():
             prueba = replace(self.cfg, modo="local", motor_local=nombres_motor[motor.get()], url_mtplx=url_m.get(),
                              url_ollama=url_o.get())
-            try:
-                lista = crear_cliente(prueba).modelos()
+            nombre_motor, url = motor.get(), e_url.get()
+
+            def fin(lista, error):
+                if error is not None:
+                    messagebox.showerror(NOMBRE, f"{nombre_motor} no responde en {url}.", parent=v)
+                    return
                 e_mod["values"] = lista
-                messagebox.showinfo(NOMBRE, f"{len(lista)} modelo(s) disponibles en {motor.get()}.", parent=v)
-            except Exception:
-                messagebox.showerror(NOMBRE, f"{motor.get()} no responde en {e_url.get()}.", parent=v)
-        ttk.Button(loc, text="Cargar modelos disponibles", command=cargar_local).grid(row=4, column=1, sticky="w", pady=4)
+                messagebox.showinfo(NOMBRE, f"{len(lista)} modelo(s) disponibles en {nombre_motor}.", parent=v)
+            en_segundo_plano(boton_local, lambda: crear_cliente(prueba).modelos(), fin)
+        boton_local = ttk.Button(loc, text="Cargar modelos disponibles", command=cargar_local)
+        boton_local.grid(row=4, column=1, sticky="w", pady=4)
         ayuda(loc, 5, "MTPLX: deja el modelo vacío para usar el que tengas cargado en la app MTPLX. En un M5 Pro de "
                       "64 GB: Qwen 3.8 27B o Gemma 4 en sus variantes \"Optimized\", con contexto 32768 (65536 si "
                       "trabajas con expedientes muy largos y no te importa esperar algo más).")
@@ -680,33 +922,50 @@ class Aplicacion:
 
         def cargar_nube():
             prueba = replace(self.cfg, modo="nube")
-            try:
-                lista = crear_cliente(prueba).modelos()
+
+            def fin(lista, error):
+                if error is not None:
+                    messagebox.showerror(NOMBRE, "No se ha podido obtener la lista de modelos de OpenRouter.", parent=v)
+                    return
                 c_mod["values"] = MODELOS_NUBE_SUGERIDOS + [m for m in lista if m not in MODELOS_NUBE_SUGERIDOS]
                 messagebox.showinfo(NOMBRE, f"{len(lista)} modelos disponibles en OpenRouter.", parent=v)
-            except Exception:
-                messagebox.showerror(NOMBRE, "No se ha podido obtener la lista de modelos de OpenRouter.", parent=v)
-        ttk.Button(nub, text="Cargar todos los modelos", command=cargar_nube).grid(row=5, column=1, sticky="w", pady=4)
+            en_segundo_plano(boton_nube, lambda: crear_cliente(prueba).modelos(), fin)
+        boton_nube = ttk.Button(nub, text="Cargar todos los modelos", command=cargar_nube)
+        boton_nube.grid(row=5, column=1, sticky="w", pady=4)
         ttk.Checkbutton(nub, text="Solo proveedores sin retención de datos (ZDR)", variable=zdr).grid(
             row=6, column=0, columnspan=2, sticky="w", pady=(8, 2))
-        ttk.Checkbutton(nub, text="Seudonimizar DNI, NIE, IBAN, correos, teléfonos y nombres antes de enviar",
+        ttk.Checkbutton(nub, text="Seudonimizar nombres, DNI, NIE, IBAN, correos, teléfonos y domicilios antes de enviar",
                         variable=seudo).grid(row=7, column=0, columnspan=2, sticky="w", pady=2)
-        ayuda(nub, 8, "La clave se guarda en el Llavero de macOS (en Windows, en tu carpeta de usuario). Siempre se "
-                      "exige que el proveedor no use los datos para entrenar. Sonnet 5.5 basta para resumir; Opus 5.5 "
-                      "para sentencias complejas. El razonamiento \"medio\" o \"alto\" mejora el análisis pero encarece "
-                      "y alarga cada llamada. Precios y saldo en openrouter.ai.")
+        ayuda(nub, 8, "La clave se guarda en el Llavero de macOS (en Windows, en el Administrador de credenciales). "
+                      "Siempre se exige que el proveedor no use los datos para entrenar. Modelo por defecto: GPT 6.3 "
+                      "(openai/gpt-6.3-astra). Consulta las tarifas del modelo y tu saldo en OpenRouter. "
+                      "El razonamiento puede aumentar el coste y la duración de cada llamada.")
 
         # -- General --------------------------------------------------------------
         gen = ttk.Frame(cuaderno, style="Tarjeta.TFrame", padding=16)
         cuaderno.add(gen, text="General")
         ocr = tk.BooleanVar(value=self.cfg.usar_ocr)
         temp = tk.StringVar(value=str(self.cfg.temperatura))
-        motor = motor_ocr()[0]
+        nombre_ocr = motor_ocr()[0]
         texto_ocr = "Leer documentos escaneados con OCR (" + {
-            "Apple Vision": "motor de Apple", "": "no instalado"}.get(motor, motor) + ")"
+            "Apple Vision": "motor de Apple", "OCR de Windows": "motor de Windows", "": "no instalado"}.get(nombre_ocr, nombre_ocr) + ")"
         ttk.Checkbutton(gen, text=texto_ocr, variable=ocr).grid(row=0, column=0, columnspan=2, sticky="w", pady=4)
         fila(gen, 1, "Temperatura", ttk.Combobox(gen, textvariable=temp, values=["0.1", "0.2", "0.3", "0.5"], width=40))
-        ayuda(gen, 2, "Temperatura baja (0,1 a 0,3) = resúmenes más literales y estables.")
+        ayuda(gen, 2, "Temperatura baja (0,1 a 0,3) = resúmenes más literales y estables. (Algunos modelos, como GPT 6.3, "
+                      "no la admiten y la ignoran.)")
+
+        conservar = tk.BooleanVar(value=self.cfg.guardar_historial)
+        ttk.Checkbutton(gen, text="Guardar los 20 últimos resultados con datos reales en este equipo",
+                        variable=conservar).grid(row=3, column=0, columnspan=2, sticky="w", pady=6)
+
+        def vaciar_historial():
+            if messagebox.askyesno(NOMBRE, "¿Borrar todas las copias de resultados anteriores guardadas en este equipo?",
+                                   parent=v):
+                n = historial.vaciar()
+                messagebox.showinfo(NOMBRE, f"Se han borrado {n} resultado(s) anteriores.", parent=v)
+        ttk.Button(gen, text="Borrar resultados anteriores", command=vaciar_historial).grid(row=4, column=1, sticky="w",
+                                                                                            pady=(12, 0))
+        ayuda(gen, 5, f"Registro de errores: {ruta_registro()}")
 
         def entero(valor: str, defecto: int, minimo: int) -> int:
             try:
@@ -729,6 +988,7 @@ class Aplicacion:
             c.solo_zdr = zdr.get()
             c.seudonimizar = seudo.get()
             c.usar_ocr = ocr.get()
+            c.guardar_historial = conservar.get()
             try:
                 c.temperatura = min(1.0, max(0.0, float(temp.get().replace(",", "."))))
             except ValueError:
@@ -814,7 +1074,7 @@ def _medir_arranque(raiz: tk.Tk) -> None:
 
 def main() -> None:
     if "--selftest" in sys.argv:
-        from resumidor.autoprueba import autoprueba
+        from resumidor.autoprueba import autoprueba  # noqa: I001
         i = sys.argv.index("--selftest")
         sys.exit(autoprueba(sys.argv[i + 1] if len(sys.argv) > i + 1 else None))
     if os.name == "nt":
@@ -823,6 +1083,10 @@ def main() -> None:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
+    def error_en_hilo(argumentos):
+        registro().error("Error en un hilo:\n%s", "".join(traceback.format_exception(
+            argumentos.exc_type, argumentos.exc_value, argumentos.exc_traceback)))
+    threading.excepthook = error_en_hilo
     raiz = tk.Tk()
     Aplicacion(raiz)
     if "--medir-arranque" in sys.argv or os.environ.get("APREMIADOR_T0"):

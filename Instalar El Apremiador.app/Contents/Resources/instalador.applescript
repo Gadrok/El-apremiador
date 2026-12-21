@@ -14,17 +14,23 @@ property idCache : "es.benalmadena.rrhh.resumidor.instalador"
 on run
 	set biblioteca to POSIX path of (path to library folder from user domain)
 	set carpetaCache to biblioteca & "Caches/" & idCache & "/"
+	set temporal to (do shell script "dirname " & quoted form of (POSIX path of (path to me))) & "/"
+	try
+		do shell script "test -f " & quoted form of (temporal & "proyecto.txt")
+		set carpetaCache to temporal
+	end try
+	activate
 	set carpetaLogs to biblioteca & "Logs/El Apremiador/"
 	set proyecto to do shell script "cat " & quoted form of (carpetaCache & "proyecto.txt")
 	set fecha to do shell script "date +%Y%m%d-%H%M%S"
 	set registro to carpetaLogs & "instalacion-" & fecha & ".log"
-	set progreso to carpetaCache & "progreso.txt"
+	set progreso to do shell script "mktemp " & quoted form of (carpetaCache & "progreso.XXXXXX")
 	do shell script "mkdir -p " & quoted form of carpetaLogs & " && : > " & quoted form of progreso
 	set laVersion to do shell script "sed -n 's/^__version__ = \"\\(.*\\)\"/\\1/p' " & quoted form of (proyecto & "/resumidor/__init__.py")
 	set titulo to "Instalar " & nombreApp
 
 	-- Bienvenida y, si procede, MTPLX
-	set bienvenida to "Se va a compilar e instalar " & nombreApp & " " & laVersion & " en la carpeta Aplicaciones." & return & return & "Tarda unos minutos y necesita conexión a Internet. Tus ajustes y la clave de OpenRouter se conservan; si algo falla, la versión que tienes instalada no se toca." & return & return & "Autor: Fernando Jesús Hernández Ruiz, Técnico de Administración General, Ayuntamiento de Benalmádena."
+	set bienvenida to "Se va a instalar " & nombreApp & " " & laVersion & " en la carpeta Aplicaciones." & return & return & "Cierra la app antes de continuar. La compilación de respaldo y MTPLX necesitan Internet. Se conservan tus ajustes y tu clave de OpenRouter." & return & return & "Autor: Fernando Jesús Hernández Ruiz, Técnico de Administración General, Ayuntamiento de Benalmádena."
 	set opciones to " --sin-mtplx"
 	set ofrecerMtplx to false
 	if (do shell script "uname -m") is "arm64" then
@@ -35,14 +41,14 @@ on run
 		end try
 	end if
 	if ofrecerMtplx then
-		set respuesta to display dialog bienvenida & return & return & "¿Instalar también MTPLX, el motor de IA local recomendado para el modo Local?" buttons {"Cancelar", "Solo la app", "App y MTPLX"} default button "App y MTPLX" cancel button "Cancelar" with title titulo with icon note
+		set respuesta to display dialog bienvenida & return & return & "¿Instalar también MTPLX, el motor de IA local recomendado para el modo Local?" buttons {"Cancelar", "Solo la app", "App y MTPLX"} default button "Solo la app" cancel button "Cancelar" with title titulo with icon note
 		if button returned of respuesta is "App y MTPLX" then set opciones to " --mtplx"
 	else
 		display dialog bienvenida buttons {"Cancelar", "Instalar"} default button "Instalar" cancel button "Cancelar" with title titulo with icon note
 	end if
 
 	-- Compilación en segundo plano
-	set orden to "cd " & quoted form of proyecto & " && /bin/bash ./instalar.sh --no-interactivo" & opciones & " --progreso " & quoted form of progreso & " --registro " & quoted form of registro & " >/dev/null 2>&1 & echo $!"
+	set orden to "cd " & quoted form of proyecto & " || exit 1; /bin/bash ./instalar.sh --no-interactivo" & opciones & " --progreso " & quoted form of progreso & " --registro " & quoted form of registro & " >/dev/null 2>&1 & echo $!"
 	set pid to do shell script orden
 	set totalPasos to 10
 	set progress total steps to totalPasos
@@ -104,8 +110,13 @@ on run
 		set mensaje to "Versión " & laVersion & " instalada en Aplicaciones."
 		if avisos is not "" then set mensaje to mensaje & " Avisos: " & avisos
 		display notification mensaje with title nombreApp subtitle "Instalación terminada" sound name "Glass"
-		do shell script "open " & quoted form of rutaApp
-		delay 1
+		set dmg to do shell script "sed -n 's/^DMG|//p' " & quoted form of progreso
+		set botones to {"Cerrar", "Abrir"}
+		if dmg is not "" then set botones to {"Cerrar", "Mostrar .dmg", "Abrir"}
+		activate
+		set respuesta to display dialog mensaje buttons botones default button "Abrir" with title titulo with icon note
+		if button returned of respuesta is "Mostrar .dmg" then do shell script "open -R " & quoted form of dmg
+		if button returned of respuesta is "Abrir" then do shell script "open " & quoted form of rutaApp
 	else if estado is "CANCELADO" then
 		display dialog "Instalación cancelada. La versión que tenías instalada no se ha modificado." buttons {"Cerrar"} default button "Cerrar" with title titulo with icon note
 	else

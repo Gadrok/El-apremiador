@@ -1,3 +1,4 @@
+# Autor: Fernando Jesús Hernández Ruiz, Técnico de Administración General, Ayuntamiento de Benalmádena.
 """Genera documentos de prueba (alegaciones, sentencia y un escaneado)."""
 
 import os

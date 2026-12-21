@@ -5,21 +5,28 @@
          Ayuntamiento de Benalmádena.
 
   Se abre con doble clic en "Instalar El Apremiador.cmd". Muestra una ventana con barra de
-  progreso y hace todo solo:
-    1. comprueba el equipo;
-    2. descarga uv y Python 3.15 DENTRO de esta carpeta (no toca el Python del sistema);
-    3. instala las librerías y compila la app (PyInstaller en modo carpeta, sin UPX);
-    4. ejecuta la autoprueba de la app compilada y mide el arranque;
-    5. la instala en %LOCALAPPDATA%\Programs\El Apremiador sustituyendo la versión anterior
-       de forma atómica (si algo falla, la anterior queda intacta);
-    6. crea el acceso en el menú Inicio (y en el escritorio, si se pide) y la registra en
-       Configuración > Aplicaciones para poder desinstalarla;
-    7. genera "El Apremiador <versión> (Windows).zip" con la app lista para copiar a otro equipo.
+  progreso y hace todo solo, en tu usuario y sin permisos de administrador:
 
-  Ajustes y clave de OpenRouter viven en %APPDATA%\Resumidor Juridico y no se tocan.
+  Si el paquete trae la app ya compilada y comprobada en GitHub (carpeta app\El Apremiador),
+  la usa: la desbloquea, la prueba en este equipo y la instala (menos de un minuto, sin
+  descargar nada). Si no la trae o no supera la prueba, la compila aquí:
+    1. descarga uv (versión fijada y comprobada con su huella SHA-256) y Python 3.15 DENTRO
+       de esta carpeta (no toca el Python del sistema);
+    2. instala las librerías exactas de requirements-windows.lock, comprobando sus huellas;
+    3. prueba el código, compila la app (PyInstaller en modo carpeta, sin UPX) y la prueba.
+  En los dos casos:
+    - la instala en %LOCALAPPDATA%\Programs\El Apremiador sustituyendo la versión anterior de
+      forma atómica, y la vuelve a probar ya instalada (si falla, vuelve la anterior);
+    - crea el acceso en el menú Inicio (y en el escritorio, si se pide) y la registra en
+      Configuración > Aplicaciones para poder desinstalarla.
+
+  Ajustes y clave de OpenRouter (%APPDATA%\Resumidor Juridico y el Administrador de
+  credenciales) no se tocan.
   Registro: %LOCALAPPDATA%\El Apremiador\Logs\ultima-instalacion.log
 
-  Uso avanzado:  instalar.ps1 [-SoloCompilar] [-SinVentana] [-Escritorio] [-Desinstalar]
+  Uso avanzado:  instalar.ps1 [-SoloCompilar] [-Compilar] [-SinVentana] [-Escritorio] [-Desinstalar]
+     -SoloCompilar  genera la app en dist\ sin instalarla (lo usa GitHub Actions)
+     -Compilar      compila aunque el paquete traiga la app ya compilada
 #>
 [CmdletBinding()]
 param(
@@ -28,6 +35,7 @@ param(
     [string]$Registro,
     [string]$Cancelar,
     [switch]$SoloCompilar,
+    [switch]$Compilar,
     [switch]$SinVentana,
     [switch]$Escritorio,
     [switch]$Desinstalar
@@ -47,7 +55,11 @@ $DESTINO = Join-Path $DESTINO_BASE $APP
 $LOGS = Join-Path $env:LOCALAPPDATA "$APP\Logs"
 $ACCESO_MENU = Join-Path ([Environment]::GetFolderPath('Programs')) "$APP.lnk"
 $ACCESO_ESCRITORIO = Join-Path ([Environment]::GetFolderPath('Desktop')) "$APP.lnk"
+$PRECOMPILADA = Join-Path $PROYECTO "app\$APP"
 $INVARIANTE = [Globalization.CultureInfo]::InvariantCulture
+# uv fijado a una versión y comprobado con la huella SHA-256 publicada por sus autores
+$UV_VERSION = '0.13.10'
+$UV_SHA256 = '297b3881fe1adfb922becc2c1613202abb41dc83ea5ff43d472aa087ca1f8683'
 
 function Leer-Version {
     $init = Join-Path $PROYECTO 'resumidor\__init__.py'
@@ -74,7 +86,7 @@ function Quitar-Instalacion {
 #                                      FIN|ERROR|mensaje    FIN|CANCELADO
 # =====================================================================================
 $script:paso = 0
-$script:total = 10
+$script:total = 5
 $script:avisos = New-Object System.Collections.Generic.List[string]
 $script:retirada = $false      # la versión anterior se ha apartado a .anterior
 $script:terminada = $false     # la nueva versión ya está completa en su sitio
@@ -127,17 +139,36 @@ function Ejecutar {
         }
     }
     $salida = ''
+    $errores = ''
     foreach ($f in @("$tmp.out", "$tmp.err")) {
         if (Test-Path -LiteralPath $f) {
             $texto = [IO.File]::ReadAllText($f)
-            if ($f -like '*.out') { $salida = $texto }
+            if ($f -like '*.out') { $salida = $texto } else { $errores = $texto }
             if ($texto.Trim()) { Log (($texto.TrimEnd() -split "`r?`n" | ForEach-Object { "      $_" }) -join "`r`n") }
             Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
         }
     }
     if ($cancelado) { throw (New-Object System.OperationCanceledException 'cancelado') }
-    if (-not $SinComprobar -and $p.ExitCode -ne 0) { Log "    (código de salida $($p.ExitCode))"; Fallar $SiFalla }
+    if (-not $SinComprobar -and $p.ExitCode -ne 0) {
+        Log "    (código de salida $($p.ExitCode))"
+        # Se añade el motivo real que da el programa, para no culpar a Internet si no es eso
+        $motivo = (($errores + "`n" + $salida) -split "`r?`n" | Where-Object { $_ -match '^\s*(error|.*Error:)' } | Select-Object -Last 1)
+        if ($motivo) { Fallar ("$SiFalla (" + (Limpiar $motivo) + ')') } else { Fallar $SiFalla }
+    }
     return $salida
+}
+
+# Mover o borrar carpetas puede fallar unos segundos si el antivirus está revisando los
+# archivos recién copiados: se reintenta antes de rendirse, con el motivo real.
+function Reintentar([scriptblock]$accion, [string]$queHace) {
+    for ($i = 1; $i -le 15; $i++) {
+        try { & $accion; return } catch {
+            if ($i -eq 15) { Fallar "No se ha podido $queHace ($($_.Exception.Message)). Cierra El Apremiador y las ventanas del Explorador abiertas en esa carpeta y vuelve a intentarlo." }
+            Log "    (intento $i de $queHace fallido: $($_.Exception.Message); reintento)"
+            Start-Sleep -Seconds 2
+            Comprobar-Cancelacion
+        }
+    }
 }
 
 function Restaurar {
@@ -169,123 +200,214 @@ function Crear-Acceso([string]$ruta, [string]$exe) {
     $acceso.Save()
 }
 
-function Instalar {
-    if ($SoloCompilar) { $script:total = 6 }
-    Set-Location -LiteralPath $PROYECTO
+function Comprobar-Internet {
+    try {
+        $r = [Net.WebRequest]::Create('https://github.com')
+        $r.Method = 'HEAD'; $r.Timeout = 15000
+        $r.GetResponse().Close()
+    } catch [Net.WebException] {
+        if ($_.Exception.Response) { return }   # el servidor ha respondido: hay conexión
+        Fallar 'No hay conexión a Internet (o un proxy la bloquea). La primera compilación necesita descargar Python y las librerías (unos 300 MB).'
+    }
+}
 
-    # -- 1. Equipo -------------------------------------------------------------------------
+function Descargar-Uv([string]$carpeta) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $url = "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-pc-windows-msvc.zip"
+    New-Item -ItemType Directory -Force -Path $carpeta | Out-Null
+    $zip = Join-Path $carpeta 'uv.zip'
+    try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip }
+    catch { Fallar "No se ha podido descargar uv ($($_.Exception.Message)). Comprueba la conexión a Internet." }
+    $obtenido = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+    if ($obtenido -ne $UV_SHA256) {
+        Remove-Item -LiteralPath $zip -Force
+        Fallar "La huella de uv no coincide ($obtenido): la descarga está incompleta o alterada."
+    }
+    Expand-Archive -LiteralPath $zip -DestinationPath $carpeta -Force
+    Remove-Item -LiteralPath $zip -Force
+}
+
+# Ejecuta la autoprueba de una app (o del código) y devuelve el informe; falla si no la supera.
+function Autoprobar([string]$Programa, [string[]]$Argumentos, [string]$Informe, [string]$Que) {
+    if (Test-Path -LiteralPath $Informe) { Remove-Item -LiteralPath $Informe -Force }
+    $null = Ejecutar $Programa ($Argumentos + @('--selftest', $Informe)) '' -SinComprobar
+    $texto = if (Test-Path -LiteralPath $Informe) { [IO.File]::ReadAllText($Informe, [Text.Encoding]::UTF8) } else { '' }
+    if ($texto) { Log (($texto.TrimEnd() -split "`r?`n" | ForEach-Object { "    $_" }) -join "`r`n") }
+    if ($texto -notmatch 'AUTOPRUEBA SUPERADA') {
+        $motivo = ($texto -split "`r?`n" | Where-Object { $_ -match 'FALLIDA|Error' } | Select-Object -First 1)
+        if (-not $motivo) { $motivo = 'sin respuesta (puede que el antivirus la haya bloqueado)' }
+        Fallar "$Que no ha superado la autoprueba: $(Limpiar $motivo)"
+    }
+    return $texto
+}
+
+function Avisos-Autoprueba([string]$texto) {
+    if ($texto -notmatch 'Arrastrar y soltar: disponible') { Aviso 'Arrastrar y soltar no está disponible; se pueden añadir documentos con el botón.' }
+    if ($texto -match 'OCR: no disponible') {
+        Aviso 'Sin OCR: Windows no tiene ningún idioma de reconocimiento de texto ni Tesseract. Los PDF con texto y los Word se leen igual; para escaneados, añade el idioma Español en Configuración > Hora e idioma.'
+    } elseif ($texto -match 'OCR de Windows \(([^)]*)\): (.*)') {
+        $idioma = $Matches[1]; $veredicto = $Matches[2]
+        if ($veredicto -notmatch '^correcto') { Aviso "El OCR de Windows ha devuelto una lectura dudosa en la autoprueba; revisa los escaneados." }
+        if ($idioma -notmatch '^es') { Aviso "El OCR de Windows lee en ${idioma}: para leer bien tildes y eñes, añade el idioma Español en Configuración > Hora e idioma > Idioma y región." }
+    } elseif ($texto -match 'OCR Tesseract \(eng\)') {
+        Aviso 'Tesseract no tiene el idioma español: el OCR funciona, pero leerá peor tildes y eñes.'
+    } elseif ($texto -match 'OCR Tesseract.*dudosa') {
+        Aviso 'El OCR de Tesseract ha devuelto una lectura dudosa en la autoprueba; revisa los escaneados.'
+    }
+}
+
+function Medir-Arranque([string]$exe) {
+    # Dos aperturas (la primera suele ir más lenta por el antivirus); vale la segunda.
+    $archivo = Join-Path $env:TEMP "apremiador-arranque-$PID.txt"
+    $segundos = ''
+    foreach ($i in 1..2) {
+        if (Test-Path -LiteralPath $archivo) { Remove-Item -LiteralPath $archivo -Force }
+        $env:APREMIADOR_ARRANQUE_ARCHIVO = $archivo
+        $env:APREMIADOR_T0 = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0).ToString('F3', $INVARIANTE)
+        $null = Ejecutar $exe @('--medir-arranque') '' -SinComprobar
+        if (Test-Path -LiteralPath $archivo) { $segundos = ([IO.File]::ReadAllText($archivo) -replace 'ARRANQUE', '').Trim() }
+    }
+    Remove-Item Env:\APREMIADOR_T0, Env:\APREMIADOR_ARRANQUE_ARCHIVO -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $archivo -Force -ErrorAction SilentlyContinue
+    if ($segundos) { Ok "Tiempo hasta ver la ventana: $segundos s" }
+}
+
+function Version-Exe([string]$exe) {
+    try { return [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion } catch { return '' }
+}
+
+# Compila la app en esta carpeta y devuelve la carpeta generada (dist\El Apremiador)
+function Compilar-Aqui {
+    Comprobar-Internet
+    # -- uv dentro de la carpeta ----------------------------------------------------------
+    $herramientas = Join-Path $PROYECTO '.herramientas'
+    New-Item -ItemType Directory -Force -Path $herramientas | Out-Null
+    $env:UV_PYTHON_INSTALL_DIR = Join-Path $herramientas 'python'
+    $env:UV_CACHE_DIR = Join-Path $herramientas 'cache'
+    # Solo el Python que descarga uv (no se combina con UV_PYTHON_PREFERENCE: uv rechaza las dos)
+    $env:UV_MANAGED_PYTHON = '1'
+    $env:UV_NO_CONFIG = '1'          # sin ajustes de uv del usuario que cambien lo que se instala
+    $env:UV_NO_PROGRESS = '1'
+    $env:PYTHONUTF8 = '1'            # salida en UTF-8: las tildes no rompen la autoprueba
+    $env:PYTHONIOENCODING = 'utf-8'
+    Remove-Item Env:\UV_PYTHON_PREFERENCE -ErrorAction SilentlyContinue
+    $carpetaUv = Join-Path $herramientas "uv-$UV_VERSION"
+    $UV = Join-Path $carpetaUv 'uv.exe'
+    Paso "Descargando uv $UV_VERSION (gestor de Python)"
+    if (-not (Test-Path -LiteralPath $UV)) { Descargar-Uv $carpetaUv }
+    if (-not (Test-Path -LiteralPath $UV)) { Fallar 'uv no se ha instalado correctamente.' }
+    Ok ((Ejecutar $UV @('--version') 'uv no funciona.').Trim())
+
+    # -- Python 3.15 dentro de la carpeta (se reutiliza si no ha cambiado nada) -------------
+    $PY_VERSION = ([IO.File]::ReadAllText((Join-Path $PROYECTO '.python-version'))).Trim()
+    Paso "Preparando Python $PY_VERSION"
+    $venv = Join-Path $PROYECTO '.venv'
+    $PY = Join-Path $venv 'Scripts\python.exe'
+    $lock = Join-Path $PROYECTO 'requirements-windows.lock'
+    $huella = "$PY_VERSION " + (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash
+    $marca = Join-Path $venv 'apremiador-huella.txt'
+    $reutilizar = (Test-Path -LiteralPath $PY) -and (Test-Path -LiteralPath $marca) -and (([IO.File]::ReadAllText($marca)).Trim() -eq $huella)
+    if ($reutilizar) {
+        Ok 'Se reutiliza el entorno de la instalación anterior (mismo Python y mismas librerías)'
+    } else {
+        # --no-bin y --no-registry: no deja nada fuera de esta carpeta (ni PATH ni registro de Windows)
+        $null = Ejecutar $UV @('python', 'install', '--no-bin', '--no-registry', $PY_VERSION) "No se ha podido descargar Python $PY_VERSION."
+        if (Test-Path -LiteralPath $venv) { Reintentar { Remove-Item -LiteralPath $venv -Recurse -Force } 'borrar el entorno anterior' }
+        $null = Ejecutar $UV @('venv', '--python', $PY_VERSION, '.venv') 'No se ha podido preparar el entorno de Python.'
+    }
+    $tk = (Ejecutar $PY @('-c', 'import tkinter; print(tkinter.Tcl().eval(''info patchlevel''))') 'El Python descargado no incluye la interfaz gráfica (Tk).').Trim()
+    Ok ("{0} · Tk {1}" -f (Ejecutar $PY @('--version') 'Python no funciona.').Trim(), $tk)
+
+    # -- Librerías exactas, con huellas ---------------------------------------------------
+    Paso 'Instalando librerías (versiones exactas y comprobadas)'
+    if (-not $reutilizar) {
+        $null = Ejecutar $UV @('pip', 'sync', '--python', $PY, '--require-hashes', 'requirements-windows.lock') 'No se han podido instalar las librerías.'
+        [IO.File]::WriteAllText($marca, $huella)
+    }
+    Ok 'Librerías instaladas'
+
+    # -- Autoprueba del código antes de compilar ---------------------------------------------
+    Paso 'Probando el código'
+    New-Item -ItemType Directory -Force -Path (Join-Path $PROYECTO 'build') | Out-Null
+    $null = Autoprobar $PY @('app.py') (Join-Path $env:TEMP "apremiador-autoprueba-codigo-$PID.txt") 'El código'
+    Ok 'Código comprobado'
+
+    # -- Compilación (la misma receta que en Mac y en GitHub) --------------------------------
+    Paso "Compilando $APP $VERSION (unos minutos)"
+    $null = Ejecutar $PY @('herramientas\compilar.py') 'Falló la compilación.'
+    $carpeta = Join-Path $PROYECTO "dist\$APP"
+    if (-not (Test-Path -LiteralPath (Join-Path $carpeta "$APP.exe"))) { Fallar "No se ha generado $APP.exe." }
+    return $carpeta
+}
+
+function Instalar {
+    Set-Location -LiteralPath $PROYECTO
+    $hayPrecompilada = (-not $SoloCompilar) -and (-not $Compilar) -and (Test-Path -LiteralPath (Join-Path $PRECOMPILADA "$APP.exe"))
+    $script:total = if ($SoloCompilar) { 7 } elseif ($hayPrecompilada) { 5 } else { 11 }
+
+    # -- Equipo -------------------------------------------------------------------------
     Paso 'Comprobando el equipo'
-    if (-not (Test-Path -LiteralPath (Join-Path $PROYECTO 'pyproject.toml'))) {
-        Fallar 'No encuentro el proyecto. Descomprime el ZIP completo (clic derecho > Extraer todo) y vuelve a abrir el instalador.'
+    if ($PROYECTO -match '\\(Temp|INetCache)\\' -and $PROYECTO -match '\.zip') {
+        Fallar 'Estás abriendo el instalador desde dentro del ZIP. Descomprímelo primero (clic derecho > Extraer todo) y abre el instalador desde la carpeta extraída.'
+    }
+    foreach ($necesario in @('pyproject.toml', 'app.py', 'resumidor\__init__.py', 'requirements-windows.lock', 'herramientas\compilar.py')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $PROYECTO $necesario))) {
+            Fallar "Falta $necesario. Descomprime el ZIP completo (clic derecho > Extraer todo) y abre el instalador desde la carpeta extraída, sin mover archivos sueltos al Escritorio o a Descargas."
+        }
     }
     $so = [Environment]::OSVersion.Version
     if ($so.Major -lt 10 -or $so.Build -lt 17763) { Fallar 'Hace falta Windows 10 (versión 1809) o posterior.' }
     if (-not [Environment]::Is64BitOperatingSystem) { Fallar 'Hace falta Windows de 64 bits.' }
     $arq = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     $libre = try { (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($PROYECTO))).AvailableFreeSpace } catch { 10GB }
-    if ($libre -lt 3GB) { Fallar ('Hace falta al menos 3 GB libres en el disco (hay {0:N1} GB).' -f ($libre / 1GB)) }
+    $minimo = if ($hayPrecompilada) { 1GB } else { 3GB }
+    if ($libre -lt $minimo) { Fallar ('Hace falta al menos {0:N0} GB libres en el disco (hay {1:N1} GB).' -f ($minimo / 1GB), ($libre / 1GB)) }
     $nombreSo = try { (Get-CimInstance Win32_OperatingSystem).Caption } catch { 'Windows' }
     Ok ("{0} (compilación {1}) · {2} · {3:N0} GB libres" -f $nombreSo, $so.Build, $arq, ($libre / 1GB))
     Ok "Proyecto en $PROYECTO"
-    if ($PROYECTO -match 'OneDrive') { Aviso 'La carpeta está dentro de OneDrive: conviene moverla fuera para no sincronizar cerca de 1 GB de herramientas.' }
+    if ($PROYECTO -match 'OneDrive' -and -not $hayPrecompilada) { Aviso 'La carpeta está dentro de OneDrive: conviene moverla fuera para no sincronizar cerca de 1 GB de herramientas.' }
 
-    # -- 2. uv dentro de la carpeta ----------------------------------------------------------
-    $herramientas = Join-Path $PROYECTO '.herramientas'
-    New-Item -ItemType Directory -Force -Path $herramientas | Out-Null
-    $env:UV_PYTHON_INSTALL_DIR = Join-Path $herramientas 'python'
-    $env:UV_CACHE_DIR = Join-Path $herramientas 'cache'
-    $env:UV_PYTHON_PREFERENCE = 'only-managed'
-    $env:UV_NO_PROGRESS = '1'
-    $UV = Join-Path $herramientas 'uv.exe'
-    Paso 'Descargando uv (gestor de Python)'
-    if (-not (Test-Path -LiteralPath $UV)) {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        $script_uv = Join-Path $env:TEMP 'apremiador-uv-install.ps1'
-        try { Invoke-WebRequest -UseBasicParsing -Uri 'https://astral.sh/uv/install.ps1' -OutFile $script_uv }
-        catch { Fallar 'No se ha podido descargar uv. Comprueba la conexión a Internet.' }
-        $env:UV_INSTALL_DIR = $herramientas
-        $env:UV_NO_MODIFY_PATH = '1'
-        $null = Ejecutar 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script_uv) 'No se ha podido instalar uv.'
-        Remove-Item -LiteralPath $script_uv -Force -ErrorAction SilentlyContinue
-        if (-not (Test-Path -LiteralPath $UV)) {
-            $hallado = Get-ChildItem -LiteralPath $herramientas -Recurse -Filter 'uv.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($hallado) { Move-Item -LiteralPath $hallado.FullName -Destination $UV } else { Fallar 'uv no se ha instalado correctamente.' }
+    $CARPETA = $null
+    $informe = Join-Path $env:TEMP "apremiador-autoprueba-$PID.txt"
+    if ($hayPrecompilada) {
+        # -- App ya compilada y probada en GitHub ---------------------------------------------
+        Paso 'Comprobando la app incluida en el paquete'
+        # Quita la marca "descargado de Internet" para que SmartScreen no bloquee la app ni sus DLL
+        Get-ChildItem -LiteralPath $PRECOMPILADA -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
+        $versionApp = Version-Exe (Join-Path $PRECOMPILADA "$APP.exe")
+        if (-not $VERSION -or $versionApp -ne $VERSION) {
+            Aviso "La app incluida es la versión $versionApp y el código la ${VERSION}: se compila de nuevo."
+            $hayPrecompilada = $false
+        } else {
+            try {
+                $texto = Autoprobar (Join-Path $PRECOMPILADA "$APP.exe") @() $informe 'La app incluida'
+                Avisos-Autoprueba $texto
+                $CARPETA = $PRECOMPILADA
+                Ok "App $VERSION comprobada en este equipo"
+            } catch [System.ApplicationException] {
+                Aviso "$($_.Exception.Message). Se compila en este equipo."
+                $hayPrecompilada = $false
+            }
         }
+        if (-not $hayPrecompilada) { $script:total = 12 }
     }
-    Ok ((Ejecutar $UV @('--version') 'uv no funciona.').Trim())
-
-    # -- 3. Python 3.15 dentro de la carpeta --------------------------------------------------
-    $PY_VERSION = ([IO.File]::ReadAllText((Join-Path $PROYECTO '.python-version'))).Trim()
-    Paso "Descargando Python $PY_VERSION"
-    # --no-bin y --no-registry: no deja nada fuera de esta carpeta (ni PATH ni registro de Windows)
-    $null = Ejecutar $UV @('python', 'install', '--no-bin', '--no-registry', $PY_VERSION) "No se ha podido descargar Python $PY_VERSION. Comprueba la conexión a Internet."
-    $venv = Join-Path $PROYECTO '.venv'
-    if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
-    $null = Ejecutar $UV @('venv', '--python', $PY_VERSION, '.venv') 'No se ha podido preparar el entorno de Python.'
-    $PY = Join-Path $venv 'Scripts\python.exe'
-    $tk = (Ejecutar $PY @('-c', 'import tkinter; print(tkinter.Tcl().eval(''info patchlevel''))') 'El Python descargado no incluye la interfaz gráfica (Tk).').Trim()
-    Ok ("{0} · Tk {1}" -f (Ejecutar $PY @('--version') 'Python no funciona.').Trim(), $tk)
-
-    # -- 4. Librerías ----------------------------------------------------------------------
-    Paso 'Instalando librerías'
-    $null = Ejecutar $UV @('pip', 'install', '--quiet', '--python', $PY, '-r', 'requirements.txt', '-r', 'requirements-compilacion.txt') 'No se han podido instalar las librerías (revisa la conexión a Internet).'
-    Ok 'Librerías instaladas'
-
-    # -- 5. Compilación ----------------------------------------------------------------------
-    Paso "Compilando $APP $VERSION (unos minutos)"
-    foreach ($d in @('build', 'dist')) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
-    $excluir = @('unittest', 'pydoc', 'pydoc_data', 'doctest', 'idlelib', 'turtle', 'turtledemo', 'test', 'setuptools',
-        'pkg_resources', 'pip', 'sqlite3', 'curses', 'dbm', 'xmlrpc', 'multiprocessing', 'asyncio', 'numpy',
-        'onnxruntime', 'yaml', 'ensurepip', 'venv', 'distutils', 'http.server', 'socketserver', 'ftplib', 'imaplib',
-        'smtplib', 'poplib', 'mailbox', 'wsgiref', 'tkinter.tix')
-    $argumentos = @('--noconfirm', '--clean', '--log-level', 'WARN', '--windowed', '--onedir', '--noupx',
-        '--name', $APP,
-        '--icon', (Join-Path $PROYECTO 'recursos\icono.ico'),
-        '--version-file', (Join-Path $PROYECTO 'windows_version.txt'))
-    foreach ($m in $excluir) { $argumentos += @('--exclude-module', $m) }
-    $argumentos += 'app.py'
-    $null = Ejecutar (Join-Path $venv 'Scripts\pyinstaller.exe') $argumentos 'Falló la compilación.'
-    $CARPETA = Join-Path $PROYECTO "dist\$APP"
-    $EXE = Join-Path $CARPETA "$APP.exe"
-    if (-not (Test-Path -LiteralPath $EXE)) { Fallar "No se ha generado $APP.exe." }
+    if (-not $CARPETA) {
+        $CARPETA = @(Compilar-Aqui)[-1]
+        Paso 'Autoprueba de la app compilada'
+        $texto = Autoprobar (Join-Path $CARPETA "$APP.exe") @() (Join-Path $PROYECTO 'build\autoprueba.txt') 'La app compilada'
+        Avisos-Autoprueba $texto
+        Medir-Arranque (Join-Path $CARPETA "$APP.exe")
+        Ok 'Autoprueba superada'
+    }
     $tam = (Get-ChildItem -LiteralPath $CARPETA -Recurse -File | Measure-Object -Property Length -Sum).Sum
-    Ok ("App generada ({0:N0} MB)" -f ($tam / 1MB))
-
-    # -- 6. Autoprueba y tiempo de arranque ---------------------------------------------------
-    Paso 'Autoprueba de la app compilada'
-    $resultado = Join-Path $PROYECTO 'build\autoprueba.txt'
-    $null = Ejecutar $EXE @('--selftest', $resultado) '' -SinComprobar
-    $texto = if (Test-Path -LiteralPath $resultado) { [IO.File]::ReadAllText($resultado, [Text.Encoding]::UTF8) } else { '' }
-    if ($texto) { Log (($texto.TrimEnd() -split "`r?`n" | ForEach-Object { "    $_" }) -join "`r`n") }
-    if ($texto -notmatch 'AUTOPRUEBA SUPERADA') {
-        $motivo = ($texto -split "`r?`n" | Where-Object { $_ -match 'FALLIDA|Error' } | Select-Object -First 1)
-        if (-not $motivo) { $motivo = 'sin respuesta' }
-        Fallar "La autoprueba de la app ha fallado: $motivo"
-    }
-    if ($texto -notmatch 'Arrastrar y soltar: disponible') { Aviso 'Arrastrar y soltar no está disponible; se pueden añadir documentos con el botón.' }
-    if ($texto -match 'OCR: no disponible') { Aviso 'Sin OCR en Windows: instala Tesseract con el idioma español para leer PDF escaneados e imágenes (los PDF con texto y los Word se leen igual).' }
-    elseif ($texto -match 'OCR Tesseract \(eng\)') { Aviso 'Tesseract no tiene el idioma español: el OCR funciona, pero leerá peor tildes y eñes. Reinstálalo marcando "Spanish" en los idiomas adicionales.' }
-    elseif ($texto -match 'OCR Tesseract.*dudosa') { Aviso 'El OCR de Tesseract ha devuelto una lectura dudosa en la autoprueba; revisa los escaneados.' }
-    # Arranque: dos aperturas (la primera suele ir más lenta por el antivirus); vale la segunda.
-    $archivo = Join-Path $PROYECTO 'build\arranque.txt'
-    $segundos = ''
-    foreach ($i in 1..2) {
-        if (Test-Path -LiteralPath $archivo) { Remove-Item -LiteralPath $archivo -Force }
-        $env:APREMIADOR_ARRANQUE_ARCHIVO = $archivo
-        $env:APREMIADOR_T0 = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0).ToString('F3', $INVARIANTE)
-        $null = Ejecutar $EXE @('--medir-arranque') '' -SinComprobar
-        if (Test-Path -LiteralPath $archivo) { $segundos = ([IO.File]::ReadAllText($archivo) -replace 'ARRANQUE', '').Trim() }
-    }
-    Remove-Item Env:\APREMIADOR_T0, Env:\APREMIADOR_ARRANQUE_ARCHIVO -ErrorAction SilentlyContinue
-    if ($segundos) { Ok "Tiempo hasta ver la ventana: $segundos s" }
-    Ok 'Autoprueba superada'
+    Ok ("Tamaño de la app: {0:N0} MB" -f ($tam / 1MB))
 
     if ($SoloCompilar) {
-        Progreso "FIN|OK|$EXE|$(Limpiar ($script:avisos -join ' / '))"
+        Progreso "FIN|OK|$(Join-Path $CARPETA "$APP.exe")|$(Limpiar ($script:avisos -join ' / '))"
         return
     }
 
-    # -- 7. Instalación atómica ------------------------------------------------------------------
+    # -- Instalación atómica ------------------------------------------------------------------
     Paso 'Instalando en Programas'
     Comprobar-Cancelacion
     $abierta = Get-Process -Name $APP -ErrorAction SilentlyContinue |
@@ -294,19 +416,26 @@ function Instalar {
     $nueva = "$DESTINO.instalando"
     $anterior = "$DESTINO.anterior"
     New-Item -ItemType Directory -Force -Path $DESTINO_BASE | Out-Null
-    foreach ($d in @($nueva, $anterior)) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
+    if ((Test-Path -LiteralPath $anterior) -and -not (Test-Path -LiteralPath $DESTINO)) { Move-Item -LiteralPath $anterior -Destination $DESTINO }
+    foreach ($d in @($nueva, $anterior)) {
+        if (Test-Path -LiteralPath $d) { Reintentar { Remove-Item -LiteralPath $d -Recurse -Force } "borrar $d" }
+    }
+    Log "    Copiando la app a $nueva"
     Copy-Item -LiteralPath $CARPETA -Destination $nueva -Recurse
+    Get-ChildItem -LiteralPath $nueva -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
     # Desinstalador propio dentro de la app (lo usa Configuración > Aplicaciones)
     $qMenu = $ACCESO_MENU -replace "'", "''"; $qEscritorio = $ACCESO_ESCRITORIO -replace "'", "''"; $qDestino = $DESTINO -replace "'", "''"
     $desinstalador = @"
 # Desinstalador de $APP. Autor: $AUTOR.
-# Tus ajustes y la clave de OpenRouter (%APPDATA%\Resumidor Juridico) se conservan.
+# Tus ajustes y la clave de OpenRouter (%APPDATA%\Resumidor Juridico y el Administrador de credenciales) se conservan.
 Add-Type -AssemblyName System.Windows.Forms
-`$r = [System.Windows.Forms.MessageBox]::Show('¿Desinstalar ${APP}? Tus ajustes se conservan.', '$APP', 'YesNo', 'Question')
+`$r = [System.Windows.Forms.MessageBox]::Show('¿Desinstalar ${APP}? Tus ajustes y tu clave de OpenRouter se conservan.', '$APP', 'YesNo', 'Question')
 if (`$r -ne 'Yes') { exit 1 }
 Set-Location `$env:TEMP
-Get-Process -Name '$APP' -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 500
+if (Get-Process -Name '$APP' -ErrorAction SilentlyContinue) {
+    [System.Windows.Forms.MessageBox]::Show('Guarda el trabajo y cierra $APP antes de desinstalar.', '$APP') | Out-Null
+    exit 1
+}
 foreach (`$ruta in @('$qMenu', '$qEscritorio')) { if (Test-Path -LiteralPath `$ruta) { Remove-Item -LiteralPath `$ruta -Force } }
 if (Test-Path '$CLAVE_DESINSTALAR') { Remove-Item '$CLAVE_DESINSTALAR' -Recurse -Force }
 Remove-Item -LiteralPath '$qDestino' -Recurse -Force
@@ -314,15 +443,20 @@ Remove-Item -LiteralPath '$qDestino' -Recurse -Force
 "@
     [IO.File]::WriteAllText((Join-Path $nueva 'desinstalar.ps1'), $desinstalador, (New-Object Text.UTF8Encoding $true))
     if (Test-Path -LiteralPath $DESTINO) {
-        Move-Item -LiteralPath $DESTINO -Destination $anterior
+        Log '    Apartando la versión anterior'
+        Reintentar { Move-Item -LiteralPath $DESTINO -Destination $anterior } 'apartar la versión anterior'
         $script:retirada = $true
     }
-    Move-Item -LiteralPath $nueva -Destination $DESTINO
+    Log '    Colocando la versión nueva'
+    Reintentar { Move-Item -LiteralPath $nueva -Destination $DESTINO } 'colocar la versión nueva'
     $script:colocada = $true
     $EXE_INSTALADO = Join-Path $DESTINO "$APP.exe"
-    Ok "$DESTINO (tus ajustes y la clave de OpenRouter se conservan)"
+    # Prueba de la app ya instalada: si falla, se vuelve a la versión anterior
+    $null = Autoprobar $EXE_INSTALADO @() $informe 'La app instalada'
+    Remove-Item -LiteralPath $informe -Force -ErrorAction SilentlyContinue
+    Ok "$DESTINO (comprobada; tus ajustes y la clave de OpenRouter se conservan)"
 
-    # -- 8. Menú Inicio, búsqueda y Configuración > Aplicaciones ---------------------------------------
+    # -- Menú Inicio, escritorio y Configuración > Aplicaciones ---------------------------------------
     Paso 'Creando accesos y registrando la app'
     Crear-Acceso $ACCESO_MENU $EXE_INSTALADO
     Ok 'Acceso en el menú Inicio (aparece también en la búsqueda de Windows)'
@@ -331,6 +465,7 @@ Remove-Item -LiteralPath '$qDestino' -Recurse -Force
     $valores = @{
         DisplayName = $APP; DisplayVersion = $VERSION; DisplayIcon = "$EXE_INSTALADO,0"
         Publisher = $AUTOR; Comments = "Autor: $AUTOR"; InstallLocation = $DESTINO
+        InstallDate = (Get-Date -Format 'yyyyMMdd')
         UninstallString = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$DESTINO\desinstalar.ps1`""
     }
     foreach ($k in $valores.Keys) { New-ItemProperty -Path $CLAVE_DESINSTALAR -Name $k -Value $valores[$k] -PropertyType String -Force | Out-Null }
@@ -340,15 +475,16 @@ Remove-Item -LiteralPath '$qDestino' -Recurse -Force
     if (Test-Path -LiteralPath $anterior) { Remove-Item -LiteralPath $anterior -Recurse -Force -ErrorAction SilentlyContinue }
     Ok 'Registrada en Configuración > Aplicaciones (desde ahí se desinstala)'
 
-    # -- 9. Paquete versionado (equivalente al .dmg de macOS) ----------------------------------------
-    Paso 'Creando el paquete .zip versionado'
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip = Join-Path $PROYECTO "$APP $VERSION (Windows).zip"
-    if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-    try { [IO.Compression.ZipFile]::CreateFromDirectory($CARPETA, $zip, [IO.Compression.CompressionLevel]::Optimal, $true) ; Ok (Split-Path $zip -Leaf) }
-    catch { Aviso "No se ha podido crear el .zip: $($_.Exception.Message)" }
+    # -- Paquete con la app compilada aquí (para copiarla a otro equipo) ------------------------------
+    if ($CARPETA -ne $PRECOMPILADA) {
+        Paso 'Creando el paquete .zip versionado'
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = Join-Path $PROYECTO "$APP $VERSION (Windows, app).zip"
+        if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+        try { [IO.Compression.ZipFile]::CreateFromDirectory($CARPETA, $zip, [IO.Compression.CompressionLevel]::Optimal, $true) ; Ok (Split-Path $zip -Leaf) }
+        catch { Aviso "No se ha podido crear el .zip: $($_.Exception.Message)" }
+    }
 
-    # -- 10. Fin ---------------------------------------------------------------------------------
     Paso 'Instalación terminada'
     if ($script:avisos.Count) { Log ("    Avisos: " + ($script:avisos -join ' / ')) }
     Progreso "FIN|OK|$EXE_INSTALADO|$(Limpiar ($script:avisos -join ' / '))"
@@ -361,8 +497,14 @@ function Iniciar-Trabajador {
     }
     Log "$APP $VERSION · instalación para Windows · $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
     Log "Autor: $AUTOR"
+    Log "PowerShell $($PSVersionTable.PSVersion) · $PROYECTO"
     $codigo = 0
+    # Una sola instalación a la vez (dos ventanas abiertas por error se pisarían)
+    $mutex = New-Object Threading.Mutex($false, 'Local\ElApremiadorInstalador')
+    $tengo = $false
     try {
+        try { $tengo = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $tengo = $true }
+        if (-not $tengo) { Fallar 'Ya hay otra instalación de El Apremiador en marcha. Espera a que termine.' }
         $null = Instalar
     } catch [System.OperationCanceledException] {
         $null = Restaurar
@@ -378,10 +520,12 @@ function Iniciar-Trabajador {
         Log "ERROR: $mensaje"
         Log ($e | Out-String)
         Log $e.ScriptStackTrace
-        $null = Restaurar
+        if ($tengo) { $null = Restaurar }
         Progreso "FIN|ERROR|$(Limpiar $mensaje)"
         $codigo = 1
     } finally {
+        if ($tengo) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
         try { Copy-Item -LiteralPath $Registro -Destination (Join-Path (Split-Path $Registro) 'ultima-instalacion.log') -Force } catch { }
     }
     return $codigo
@@ -399,13 +543,16 @@ function Mostrar-Ventana {
     [System.Windows.Forms.Application]::EnableVisualStyles()
 
     New-Item -ItemType Directory -Force -Path $LOGS | Out-Null
-    $marca = '{0:yyyyMMdd-HHmmss}' -f (Get-Date)
+    $marca = ('{0:yyyyMMdd-HHmmss}' -f (Get-Date)) + "-$PID"
+    Get-ChildItem -LiteralPath $LOGS -Filter 'instalacion-*.log' -File | Sort-Object LastWriteTime -Descending |
+        Select-Object -Skip 9 | Remove-Item -Force -ErrorAction SilentlyContinue
     $estado = @{
         Registro = Join-Path $LOGS "instalacion-$marca.log"
         Progreso = Join-Path $env:TEMP "apremiador-progreso-$marca.txt"
         Cancelar = Join-Path $env:TEMP "apremiador-cancelar-$marca"
         Proceso = $null; Inicio = $null; Fin = $false; Leidas = 0; Exe = ''
     }
+    $precompilada = (-not $SoloCompilar) -and (-not $Compilar) -and (Test-Path -LiteralPath (Join-Path $PRECOMPILADA "$APP.exe"))
 
     $fuente = New-Object System.Drawing.Font('Segoe UI', 9.5)
     $form = New-Object System.Windows.Forms.Form
@@ -428,7 +575,11 @@ function Mostrar-Ventana {
     $creditos.ForeColor = [System.Drawing.Color]::DimGray
     $creditos.SetBounds(26, 54, 510, 54)
     $texto = New-Object System.Windows.Forms.Label
-    $texto.Text = "Se descargará Python 3.15 dentro de esta carpeta, se compilará la app, se comprobará y se instalará en tu usuario (sin permisos de administrador). La primera vez tarda unos minutos; las siguientes, menos.`r`n`r`nTus ajustes y la clave de OpenRouter se conservan."
+    if ($precompilada) {
+        $texto.Text = "Se comprobará la app en este equipo y se instalará en tu usuario (sin permisos de administrador). Tarda menos de un minuto y no descarga nada.`r`n`r`nTus ajustes y la clave de OpenRouter se conservan."
+    } else {
+        $texto.Text = "Se descargará Python 3.15 dentro de esta carpeta, se compilará la app, se comprobará y se instalará en tu usuario (sin permisos de administrador). La primera vez tarda unos minutos; las siguientes, menos.`r`n`r`nTus ajustes y la clave de OpenRouter se conservan."
+    }
     $texto.SetBounds(26, 116, 510, 90)
     $casilla = New-Object System.Windows.Forms.CheckBox
     $casilla.Text = 'Crear también un acceso en el escritorio'
@@ -449,7 +600,7 @@ function Mostrar-Ventana {
     $form.Controls.AddRange(@($titulo, $creditos, $texto, $casilla, $barra, $detalle, $boton, $secundario))
     $form.AcceptButton = $boton
 
-    if ($PROYECTO -match 'OneDrive') {
+    if ($PROYECTO -match 'OneDrive' -and -not $precompilada) {
         $texto.Text += "`r`nAviso: esta carpeta está en OneDrive; mejor muévela fuera (por ejemplo a C:\ElApremiador)."
     }
 
@@ -480,7 +631,8 @@ function Mostrar-Ventana {
                 $barra.Value = $barra.Maximum
                 $estado.Exe = $partes[2]
                 $avisos = if ($partes.Count -gt 3) { $partes[3] } else { '' }
-                $texto.Text = "Instalación terminada.`r`n`r`n$APP está en el menú Inicio." + $(if ($avisos) { "`r`n`r`nAvisos: $avisos" } else { '' })
+                $donde = if ($casilla.Checked) { 'en el menú Inicio y en el escritorio' } else { 'en el menú Inicio' }
+                $texto.Text = "Instalación terminada.`r`n`r`n$APP $VERSION está $donde." + $(if ($avisos) { "`r`n`r`nAvisos: $avisos" } else { '' })
                 $detalle.Text = ''
                 $boton.Text = 'Cerrar'
                 & $notificar "$APP $VERSION instalado" 'Ya puedes usarlo desde el menú Inicio.' 'Info'
@@ -494,7 +646,7 @@ function Mostrar-Ventana {
             default {
                 $mensaje = if ($partes.Count -gt 2) { $partes[2] } else { 'El instalador se ha detenido de forma inesperada.' }
                 $texto.ForeColor = [System.Drawing.Color]::Firebrick
-                $texto.Text = "No se ha podido instalar.`r`n`r`n$mensaje`r`n`r`nNo se ha cambiado nada en tu equipo."
+                $texto.Text = "No se ha podido instalar.`r`n`r`n$mensaje`r`n`r`nLa versión que tenías instalada no se ha modificado."
                 $detalle.Text = "Registro: $($estado.Registro)"
                 $boton.Text = 'Cerrar'
                 $secundario.Text = 'Ver registro'
@@ -531,7 +683,7 @@ function Mostrar-Ventana {
         $transcurrido = (Get-Date) - $estado.Inicio
         $detalle.Text = ('Tiempo transcurrido: {0:m\:ss}' -f $transcurrido)
         if ($estado.Proceso.HasExited -and -not $estado.Fin) {
-            Start-Sleep -Milliseconds 300
+            if (-not $estado.ContainsKey('Salida')) { $estado.Salida = $true; return }
             if (-not $estado.Fin) { & $terminar 'FIN|ERROR|El instalador se ha detenido de forma inesperada.' }
         }
     })
@@ -546,6 +698,7 @@ function Mostrar-Ventana {
             "-Progreso `"$($estado.Progreso)`" -Registro `"$($estado.Registro)`" -Cancelar `"$($estado.Cancelar)`""
         if ($casilla.Checked) { $argumentos += ' -Escritorio' }
         if ($SoloCompilar) { $argumentos += ' -SoloCompilar' }
+        if ($Compilar) { $argumentos += ' -Compilar' }
         $estado.Proceso = Start-Process -FilePath 'powershell.exe' -ArgumentList $argumentos -WindowStyle Hidden -PassThru
         $temporizador.Start()
     }
@@ -567,7 +720,7 @@ function Mostrar-Ventana {
                 if ($r -ne 'Yes') { return }
                 $abierta | ForEach-Object { $null = $_.CloseMainWindow() }
                 Start-Sleep -Seconds 2
-                Get-Process -Name $APP -ErrorAction SilentlyContinue | Stop-Process -Force
+                if (Get-Process -Name $APP -ErrorAction SilentlyContinue) { return }
             }
             & $empezar
         } else {
