@@ -1,3 +1,4 @@
+# Autor: Fernando Jesús Hernández Ruiz, Técnico de Administración General, Ayuntamiento de Benalmádena.
 """Abre la interfaz contra los simuladores y guarda capturas de los modos local y nube."""
 
 import glob

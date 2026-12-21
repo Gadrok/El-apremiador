@@ -8,3 +8,11 @@ tkinterdnd2>=0.7,<0.8
 pillow>=13.0,<14
 ocrmac>=1.0.1,<2; sys_platform == "darwin"
 pyobjc-framework-Vision>=13.1,<14; sys_platform == "darwin"
+# OCR integrado de Windows 10/11 (Windows.Media.Ocr), sin instalar nada más
+winrt-runtime>=4.2,<5; sys_platform == "win32"
+winrt-Windows.Foundation; sys_platform == "win32"
+winrt-Windows.Foundation.Collections; sys_platform == "win32"
+winrt-Windows.Globalization; sys_platform == "win32"
+winrt-Windows.Graphics.Imaging; sys_platform == "win32"
+winrt-Windows.Media.Ocr; sys_platform == "win32"
+winrt-Windows.Storage.Streams; sys_platform == "win32"

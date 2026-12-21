@@ -1,36 +1,22 @@
 # El Apremiador
 
-Aplicación de escritorio local para resumir documentación jurídica administrativa: alegaciones y reclamaciones de procesos selectivos (qué impugna cada aspirante y por qué, agrupando escritos idénticos), sentencias (quién gana, en qué medida y por qué) y documentación general. Funciona con IA local (MTPLX u Ollama) o en la nube (OpenRouter, con seudonimización y proveedores sin retención de datos), lee PDF con texto o escaneados (OCR de Apple en Mac, Tesseract en Windows), Word e imágenes, y exporta a Word en Book Antiqua 11 justificado y sin metadatos.
+Resúmenes de alegaciones, sentencias y expedientes en macOS y Windows. La versión 1.4.0 conserva Tkinter y permite trabajar en local con MTPLX u Ollama o en la nube con OpenRouter. Exporta a Word en Book Antiqua 11 justificado y permite guardar el cuadro de alegaciones como CSV.
 
-Autor: **Fernando Jesús Hernández Ruiz**, Técnico de Administración General, Ayuntamiento de Benalmádena.
-
-Versión **1.3.0** · Python 3.15 · macOS (Apple Silicon) y Windows 10/11.
+Fernando Jesús Hernández Ruiz, Técnico de Administración General, Ayuntamiento de Benalmádena.
 
 ## Instalación
 
-- **macOS:** doble clic en "Instalar El Apremiador" (instrucciones en [LEEME.md](LEEME.md)).
-- **Windows:** doble clic en "Instalar El Apremiador.cmd" (instrucciones en [LEEME_windows.md](LEEME_windows.md)).
+Descarga el ZIP de tu plataforma desde [Versiones](https://github.com/Gadrok/El-apremiador/releases). Descomprímelo entero.
 
-Los instaladores descargan uv y Python 3.15 dentro de la carpeta del proyecto, compilan, pasan una autoprueba e instalan la app sin usar Terminal ni consola.
+* En [macOS](LEEME.md), abre "Instalar El Apremiador.applescript" en Editor de Scripts y pulsa ▶.
+* En [Windows](LEEME_windows.md), abre "Instalar El Apremiador.cmd".
 
-## Documentación
+Los paquetes de entrega incluyen la aplicación y una opción de compilación local automática con Python 3.15.2 aislado. La descarga del código fuente requiere compilar. Consulta el [manual](MANUAL.md), las [novedades](docs/NOTAS_VERSION.md) y el [contexto técnico](docs/CONTEXTO_DEL_PROYECTO.md).
 
-- [MANUAL.md](MANUAL.md): uso, motores de IA, OCR y estructura del código.
-- [docs/CONTEXTO_DEL_PROYECTO.md](docs/CONTEXTO_DEL_PROYECTO.md): presentación técnica completa, reglas del proyecto, historial de cambios y pendientes.
+## Pruebas y compilación
 
-## Pruebas
+En Linux con pantalla, Python 3.15.2 en .venv y los diccionarios de Tesseract en español e inglés, ejecuta `bash tests/comprobar.sh`. El script inicia y detiene los simuladores de Ollama, MTPLX y OpenRouter.
 
-```
-python tests/ollama_simulado.py 11435 &
-python tests/ollama_simulado.py 11436 --estricto &
-python tests/regresion.py
-python tests/prueba_completa.py
-python tests/prueba_ocr.py
-python app.py --selftest
-```
-
-## Compilación en GitHub
-
-El flujo "Compilar" (pestaña Actions > Compilar > Run workflow) genera las versiones de macOS y Windows con los mismos scripts de instalación. Solo se ejecuta a mano o al publicar una etiqueta `v*`.
+El flujo Compilar de GitHub Actions comprueba los cambios de las solicitudes de incorporación y admite ejecución manual. Compila en Apple Silicon y Windows x64, instala desde los ZIP y conserva ambos artefactos. Las etiquetas de versión publican los dos paquetes y sus huellas SHA-256 cuando pasan todas las comprobaciones.
 
 Uso interno. © 2026 Fernando Jesús Hernández Ruiz.

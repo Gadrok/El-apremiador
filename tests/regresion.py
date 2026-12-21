@@ -1,9 +1,17 @@
-"""Pruebas de regresión: comparan la versión actual con los resultados de referencia
-generados con la versión 1.2 (Python 3.12).
+"""Pruebas de regresión: comparan la versión actual con los resultados de referencia.
+
+Referencias:
+  tests/referencia/resultados_v1.4.json  la vigente (1.4.0). Cambios aprobados frente a la 1.2:
+      seudonimización con el detector del Anonimizador (más datos protegidos), agrupación de
+      escritos idénticos que exige las mismas preguntas o artículos, regla contra instrucciones
+      ocultas en las instrucciones del modelo, cuadro de escritos en alegaciones y nuevos
+      modelos por defecto (GPT 6.3 en la nube y Qwen 3.8 27B en Ollama).
+  tests/referencia/resultados_v1.2.json  la histórica de la versión 1.2 (se conserva).
 
 Uso:
-  python tests/regresion.py --generar   (solo para crear la referencia)
-  python tests/regresion.py             (compara; sale con código 1 si algo cambia)
+  python tests/regresion.py --generar      (solo para crear la referencia, con visto bueno)
+  python tests/regresion.py                (compara con la 1.4; sale con código 1 si algo cambia)
+  python tests/regresion.py --contra-1.2   (muestra las diferencias con la versión 1.2)
 
 Requiere los simuladores en marcha:
   python tests/ollama_simulado.py 11435
@@ -28,14 +36,15 @@ os.environ["OPENROUTER_API_KEY"] = "sk-or-prueba"
 
 from resumidor.exportar import a_texto, guardar_docx  # noqa: E402
 from resumidor.extraccion import extraer  # noqa: E402
-from resumidor.ia import ConfigIA  # noqa: E402
+from resumidor.ia import ConfigIA, vaciar_cache  # noqa: E402
 from resumidor.limpieza import agrupar_similares, analizar_sentencia, detectar_citas, limpiar  # noqa: E402
 from resumidor.procesos import analizar, parrafos_salida, partir_encabezado, trocear  # noqa: E402
 from resumidor.seudonimos import Seudonimizador  # noqa: E402
 
 MUESTRAS = os.environ.get("MUESTRAS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muestras"))
 REAL = os.environ.get("ESCRITO_REAL", "")
-REFERENCIA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "referencia", "resultados_v1.2.json")
+VERSION_REF = "1.2" if "--contra-1.2" in sys.argv else "1.4"
+REFERENCIA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "referencia", f"resultados_v{VERSION_REF}.json")
 REGISTRO = "/tmp/peticiones_simulador.jsonl"
 
 
@@ -102,6 +111,7 @@ def resultados() -> dict:
                             ("general", alegaciones[:2])):
             if os.path.exists(REGISTRO):
                 os.remove(REGISTRO)
+            vaciar_cache()  # cada flujo debe llegar al simulador
             bloques = analizar(modo, rutas, cfg, "Auxiliar Administrativo, primer ejercicio", lambda f, m: None)
             peticiones = []
             if os.path.exists(REGISTRO):
@@ -158,10 +168,10 @@ if __name__ == "__main__":
     diferencias = comparar(referencia, actuales)
     comprobaciones = sum(1 for _ in json.dumps(referencia))  # tamaño, solo informativo
     if diferencias:
-        print(f"{len(diferencias)} DIFERENCIAS con la versión 1.2:")
+        print(f"{len(diferencias)} DIFERENCIAS con la versión {VERSION_REF}:")
         for d in diferencias:
             print(" -", d)
         sys.exit(1)
-    print(f"IGUAL QUE LA VERSIÓN 1.2: {len(referencia['documentos'])} documentos "
+    print(f"IGUAL QUE LA VERSIÓN {VERSION_REF}: {len(referencia['documentos'])} documentos "
           f"(texto, limpieza, citas, sentencia), {len(referencia['flujos'])} análisis completos "
           "(resultado, peticiones al modelo y Word), seudonimización y formato de salida.")

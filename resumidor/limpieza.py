@@ -148,9 +148,49 @@ def _tejas(texto: str, n: int = 5) -> set[int]:
     return {hash(" ".join(palabras[i:i + n])) for i in range(max(0, len(palabras) - n + 1))}
 
 
-def agrupar_similares(textos: list[str], umbral: float = 0.7) -> list[list[int]]:
-    """Agrupa los índices de textos sustancialmente idénticos (Jaccard de 5-gramas)."""
+_RE_REFERENCIA = re.compile(
+    r"\b(preguntas?|art[ií]culos?|arts?\.|bases?|apartados?|ejercicios?|cuesti[oó]n(?:es)?|epígrafes?|temas?)"
+    r"\s+(?:n[º°o.]*\s*)?(\d+(?:\.\d+)*(?:\s*(?:,|y|e)\s*\d+(?:\.\d+)*)*)",
+    re.IGNORECASE,
+)
+
+
+def _referencias(texto: str) -> set[tuple[str, str]]:
+    """Preguntas, artículos, bases y apartados citados con su número ("preguntas 23 y 41")."""
+    refs = set()
+    for m in _RE_REFERENCIA.finditer(texto):
+        clase = sin_acentos(m.group(1).lower())[:4]
+        for numero in re.findall(r"\d+(?:\.\d+)*", m.group(2)):
+            refs.add((clase, numero))
+    return refs
+
+
+def _tejas_contenido(texto: str, n: int = 3) -> set[int]:
+    """3-gramas de las palabras en minúscula: deja fuera nombres propios, correos y números, que son
+    justo lo que cambia entre copias de una misma plantilla."""
+    texto = re.sub(r"\S+@\S+", " ", texto)
+    palabras = [sin_acentos(p.lower()) for p in re.findall(r"\b[a-záéíóúñü]{3,}\b", texto)]
+    return {hash(" ".join(palabras[i:i + n])) for i in range(max(0, len(palabras) - n + 1))}
+
+
+def _contenido_propio(texto: str, tejas_otro: set[int]) -> int:
+    """Caracteres de los párrafos de `texto` que no están en el otro escrito (menos de la mitad de sus
+    3-gramas de contenido compartidos). La comparecencia, que solo cambia nombre y datos, no cuenta."""
+    propio = 0
+    for parrafo in texto.split("\n\n"):
+        t = _tejas_contenido(parrafo)
+        if len(t) >= 4 and len(t & tejas_otro) / len(t) < 0.5:
+            propio += len(parrafo)
+    return propio
+
+
+def agrupar_similares(textos: list[str], umbral: float = 0.7, maximo_propio: int = 120) -> list[list[int]]:
+    """Agrupa los índices de textos sustancialmente idénticos: Jaccard de 5-gramas de palabras, las
+    mismas referencias numeradas (no es el mismo escrito si uno impugna la pregunta 12 y otro la 23) y
+    que ninguno de los dos añada más de `maximo_propio` caracteres de párrafos propios."""
     conjuntos = [_tejas(t) for t in textos]
+    referencias = [_referencias(t) for t in textos]
+    contenidos = [_tejas_contenido(t) for t in textos]
     padre = list(range(len(textos)))
 
     def raiz(i: int) -> int:
@@ -170,7 +210,10 @@ def agrupar_similares(textos: list[str], umbral: float = 0.7) -> list[list[int]]
             if menor / mayor < umbral:  # cota superior del índice de Jaccard
                 continue
             inter = len(a & b)
-            if inter / (len(a) + len(b) - inter) >= umbral:
+            if (inter / (len(a) + len(b) - inter) >= umbral
+                    and referencias[i] == referencias[j]
+                    and _contenido_propio(textos[i], contenidos[j]) <= maximo_propio
+                    and _contenido_propio(textos[j], contenidos[i]) <= maximo_propio):
                 padre[raiz(j)] = raiz(i)
 
     grupos: dict[int, list[int]] = {}
@@ -421,3 +464,64 @@ def costas_fallo(fallo: str) -> str:
         destino = re.sub(r"\s+", " ", destino).strip(" ,")
         return "Con imposición de costas" + (f" ({destino})" if destino else "")
     return "No consta en el fallo"
+
+
+# ---------------------------------------------------------------------------
+# Fecha de registro de un escrito (control de plazo)
+# ---------------------------------------------------------------------------
+
+_NUM_MES = {m: i for i, m in enumerate(("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+                                        "septiembre", "octubre", "noviembre", "diciembre"), 1)}
+_NUM_MES["setiembre"] = 9
+_RE_FECHA_NUM = re.compile(r"\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{4}|\d{2})\b")
+_RE_FECHA_TXT = re.compile(r"\b(\d{1,2})\s+de\s+" + "(" + _MESES + r")\s+de(?:l)?\s+(\d{4})\b", re.IGNORECASE)
+_RE_LINEA_REGISTRO = re.compile(
+    r"registr|n[ºo°.]\s*(?:de\s+)?entrada|fecha\s+(?:y\s+hora\s+)?de\s+(?:presentaci|entrada)|presentad[oa]\s+(?:el|en\s+fecha)|"
+    r"justificante\s+de\s+presentaci|recibo\s+de\s+presentaci", re.IGNORECASE)
+_RE_LINEA_FIRMA = re.compile(r"firmad[oa]|fecha\s+(?:y\s+hora\s+)?de\s+firma|firma\s+electr", re.IGNORECASE)
+_RE_FECHA_ESCRITO = re.compile(r"\ben\s+[A-ZÁÉÍÓÚÑ][\wáéíóúñü ]{1,40},?\s+a\s+(\d{1,2}\s+de\s+" + _MESES + r"\s+de(?:l)?\s+\d{4})",
+                               re.IGNORECASE)
+
+
+def _a_fecha(texto: str):
+    import datetime
+    m = _RE_FECHA_NUM.search(texto)
+    try:
+        if m:
+            dia, mes, anio = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            anio += 2000 if anio < 100 else 0
+            return datetime.date(anio, mes, dia)
+        m = _RE_FECHA_TXT.search(texto)
+        if m:
+            return datetime.date(int(m.group(3)), _NUM_MES[sin_acentos(m.group(2).lower())], int(m.group(1)))
+    except (ValueError, KeyError):
+        return None
+    return None
+
+
+def fecha_registro(texto_bruto: str):
+    """Busca la fecha de registro de entrada en el texto sin limpiar (los sellos y pies de registro se
+    descartan al limpiar). Devuelve (fecha o None, origen): origen "registro" si procede del sello o
+    justificante de registro, "escrito" si solo consta la fecha que pone el propio escrito ("En
+    Benalmádena, a 10 de noviembre de 2026"), que no sirve para el plazo pero orienta."""
+    lineas = texto_bruto.splitlines()
+    for i, linea in enumerate(lineas):
+        if _RE_LINEA_REGISTRO.search(linea) and not _RE_LINEA_FIRMA.search(linea):
+            for candidata in (linea, lineas[i + 1] if i + 1 < len(lineas) else ""):
+                fecha = _a_fecha(candidata)
+                if fecha is not None:
+                    return fecha, "registro"
+    m = None
+    for m in _RE_FECHA_ESCRITO.finditer(texto_bruto):
+        pass
+    if m is not None:
+        fecha = _a_fecha(m.group(1))
+        if fecha is not None:
+            return fecha, "escrito"
+    return None, ""
+
+
+def leer_fecha_usuario(texto: str):
+    """Fecha escrita por el usuario (dd/mm/aaaa, dd-mm-aaaa o "15 de noviembre de 2026")."""
+    texto = (texto or "").strip()
+    return _a_fecha(texto) if texto else None

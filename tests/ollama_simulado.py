@@ -1,3 +1,4 @@
+# Autor: Fernando Jesús Hernández Ruiz, Técnico de Administración General, Ayuntamiento de Benalmádena.
 """Servidor que imita las API de Ollama, MTPLX (OpenAI en /v1) y OpenRouter (/api/v1).
 
 Uso: python ollama_simulado.py PUERTO [--estricto]
@@ -57,11 +58,11 @@ class Manejador(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/api/tags":
-            self._json({"models": [{"name": "qwen3.6:35b"}, {"name": "gemma4:26b"}]})
+            self._json({"models": [{"name": "qwen3.6:35b"}, {"name": "qwen3.8:27b"}, {"name": "gemma4:26b"}]})
         elif self.path == "/v1/models":
             self._json({"object": "list", "data": [{"id": "Youssofal/Qwen3.8-27B-MTPLX-Optimized-Speed"}]})
         elif self.path == "/api/v1/models":
-            self._json({"data": [{"id": "anthropic/claude-sonnet-5.5"}, {"id": "anthropic/claude-opus-5.5"},
+            self._json({"data": [{"id": "openai/gpt-6.3-astra"}, {"id": "anthropic/claude-sonnet-5.5"}, {"id": "anthropic/claude-opus-5.5"},
                                  {"id": "google/gemini-4-carbon"}]})
         elif self.path == "/api/v1/key":
             if self.headers.get("Authorization") != "Bearer sk-or-prueba":

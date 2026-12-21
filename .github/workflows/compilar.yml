@@ -1,43 +1,101 @@
-# Compila El Apremiador para macOS (Apple Silicon) y Windows en GitHub, con los mismos
-# scripts que se usan en casa: Python 3.15 aislado con uv, PyInstaller en modo carpeta.
-# Uso: sube el proyecto a un repositorio privado y ve a Actions > Compilar > Run workflow.
 # Autor: Fernando Jesús Hernández Ruiz, Técnico de Administración General, Ayuntamiento de Benalmádena.
 name: Compilar
-
 on:
   workflow_dispatch:
+  pull_request:
   push:
     tags: ["v*"]
 
+permissions:
+  contents: read
+
 jobs:
-  macos:
-    runs-on: macos-15
+  pruebas:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Compilar y autoprobar
-        run: ./instalar.sh --solo-compilar --no-interactivo
-      - name: Empaquetar
-        run: cd dist && ditto -c -k --keepParent "El Apremiador.app" "El-Apremiador-macOS.zip"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.10"
+      - name: Probar las tres API simuladas, OCR, ventana e instalador
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth tesseract-ocr-spa tesseract-ocr-eng
+          uv venv
+          uv pip install -r requirements.txt
+          xvfb-run -a bash tests/comprobar.sh
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Comprobar AppleScript, compilar y autoprobar
+        run: |
+          test "$(uname -m)" = arm64
+          osacompile -o "$RUNNER_TEMP/lanzador.scpt" "Instalar El Apremiador.applescript"
+          osacompile -o "$RUNNER_TEMP/asistente.app" "Instalar El Apremiador.app/Contents/Resources/instalador.applescript"
+          bash instalar.sh --solo-compilar --no-interactivo
+          grep -q 'OCR de Apple: correcto' build/autoprueba.txt
+      - name: Probar la instalación desde el ZIP y verificar la imagen de disco
+        run: |
+          .venv/bin/python herramientas/empaquetar.py macOS
+          ditto -x -k entrega/*.zip "$RUNNER_TEMP/Prueba Mac"
+          cd "$RUNNER_TEMP/Prueba Mac"/El-Apremiador-*
+          bash instalar.sh --no-interactivo --progreso "$RUNNER_TEMP/progreso"
+          grep -q '^PASO|5|5|' "$RUNNER_TEMP/progreso"
+          grep -q 'AUTOPRUEBA SUPERADA' build/autoprueba-instalada.txt
+          hdiutil verify ./*.dmg
       - uses: actions/upload-artifact@v4
         with:
-          name: El-Apremiador-macOS
-          path: |
-            dist/El-Apremiador-macOS.zip
-            build/autoprueba.txt
+          name: macOS
+          path: entrega/*.zip
+          if-no-files-found: error
 
   windows:
     runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
     steps:
       - uses: actions/checkout@v4
-      - name: Compilar y autoprobar
-        shell: powershell
+      - name: Compilar y autoprobar con PowerShell 5.1
         run: .\instalar.ps1 -SoloCompilar -SinVentana
-      - name: Empaquetar
-        shell: powershell
-        run: Compress-Archive -Path "dist\El Apremiador" -DestinationPath "dist\El-Apremiador-Windows.zip"
+      - name: Comprobar credenciales y empaquetar
+        run: |
+          .venv\Scripts\python.exe tests\prueba_secretos.py
+          if ($LASTEXITCODE) { throw 'Falló la prueba de credenciales' }
+          .venv\Scripts\python.exe herramientas\empaquetar.py Windows
+      - name: Instalar, actualizar, comprobar accesos y desinstalar
+        run: .\tests\instalador_windows.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: El-Apremiador-Windows
-          path: |
-            dist/El-Apremiador-Windows.zip
-            build/autoprueba.txt
+          name: Windows
+          path: entrega/*.zip
+          if-no-files-found: error
+
+  publicar:
+    needs: [pruebas, macos, windows]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: entrega
+          merge-multiple: true
+      - name: Publicar los dos instaladores juntos
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' resumidor/__init__.py)
+          test "$GITHUB_REF_NAME" = "v$version"
+          cd entrega
+          archivos=("El-Apremiador-$version-macOS.zip" "El-Apremiador-$version-Windows.zip")
+          sha256sum "${archivos[@]}" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "El Apremiador $version" \
+            --notes-file ../docs/NOTAS_VERSION.md "${archivos[@]}" SHA256SUMS.txt

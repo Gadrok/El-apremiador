@@ -1,3 +1,4 @@
+# Autor: Fernando Jesús Hernández Ruiz, Técnico de Administración General, Ayuntamiento de Benalmádena.
 """Prueba extremo a extremo de los tres motores contra el servidor simulado.
 
 Requiere dos simuladores en marcha:
@@ -16,11 +17,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ["OPENROUTER_API_KEY"] = "sk-or-prueba"
 
 from resumidor.exportar import a_texto, guardar_docx  # noqa: E402
-from resumidor.ia import ConfigIA, crear_cliente  # noqa: E402
+from resumidor.ia import ConfigIA, crear_cliente, vaciar_cache  # noqa: E402
 from resumidor.procesos import analizar  # noqa: E402
 from resumidor.seudonimos import Seudonimizador  # noqa: E402
 
-MUESTRAS = sys.argv[1] if len(sys.argv) > 1 else "/tmp/muestras"
+MUESTRAS = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "muestras")
 REGISTRO = "/tmp/peticiones_simulador.jsonl"
 alegaciones = [r for r in sorted(glob.glob(f"{MUESTRAS}/*.pdf")) if "sentencia" not in r]
 sentencia = [f"{MUESTRAS}/sentencia_JCA3.pdf"]
@@ -58,6 +59,7 @@ for nombre, cfg in CONFIGS.items():
     for modo, rutas in (("alegaciones", alegaciones), ("sentencia", sentencia), ("general", alegaciones[:2])):
         if os.path.exists(REGISTRO):
             os.remove(REGISTRO)
+        vaciar_cache()  # cada análisis debe llegar al simulador
         t0 = time.time()
         bloques = analizar(modo, rutas, cfg, "Auxiliar Administrativo, primer ejercicio", lambda f, m: None)
         duracion = time.time() - t0
@@ -73,6 +75,8 @@ for nombre, cfg in CONFIGS.items():
                          "12345678Z", "maria.garcia@correo.es"):
                 assert dato not in enviado, f"dato real enviado a la nube: {dato}"
             assert all(r["cuerpo"]["provider"] == {"data_collection": "deny", "zdr": True} for r in reqs)
+            assert reqs and all(r["cuerpo"]["model"] == "openai/gpt-6.3-astra" and "temperature" not in r["cuerpo"]
+                                for r in reqs)
             assert all(r["auth"] == "Bearer sk-or-prueba" for r in reqs)
             if modo == "alegaciones":
                 assert "María García López" in texto, "no se han restaurado los nombres en local"
