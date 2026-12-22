@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: instaladores-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   pruebas:
     runs-on: ubuntu-24.04
@@ -48,6 +52,7 @@ jobs:
           grep -q 'AUTOPRUEBA SUPERADA' build/autoprueba-instalada.txt
           hdiutil verify ./*.dmg
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: macOS
           path: entrega/*.zip
@@ -71,6 +76,7 @@ jobs:
       - name: Instalar, actualizar, comprobar accesos y desinstalar
         run: .\tests\instalador_windows.ps1
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: Windows
           path: entrega/*.zip
